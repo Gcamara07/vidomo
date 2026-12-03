@@ -28,6 +28,11 @@
  *     baixa em segundo plano), toca no botão e mede até o modelo na tela
  *     (performance.mark('vidomo:apartment-ready')); fps com o giro automático
  *   - GLBs por fase: leve e detalhes do prédio, maquetes (modo andar) e apartamento
+ *   - "Ver apartamento" progressivo: 1ª imagem (o interior simples já lido no modo andar,
+ *     performance.mark('vidomo:apartment-preview')) e o detalhado na tela (apartment-ready)
+ *   - Sombra (modelos com luz): --shadows auto|on|off fixa o modo do viewer
+ *     (globalThis.__VIDOMO_SHADOWS__); o relatório diz se a qualidade adaptativa desligou
+ *     a sombra (performance.mark('vidomo:shadows-off'))
  */
 import { existsSync } from 'node:fs';
 import { parseArgs } from 'node:util';
@@ -40,6 +45,7 @@ const { values } = parseArgs({
     browser: { type: 'string' },
     network: { type: 'string', default: 'slow4g' },
     unit: { type: 'string', default: '802' },
+    shadows: { type: 'string', default: 'auto' },
     json: { type: 'boolean', default: false },
   },
 });
@@ -126,6 +132,10 @@ interface RunResult {
   floorFps: number;
   /** "Ver apartamento": toque até o modelo detalhado na tela; fps com o giro. */
   apartmentMs: number | null;
+  /** Toque até a 1ª imagem (interior simples já lido); null = sem prévia. */
+  apartmentPreviewMs: number | null;
+  /** A qualidade adaptativa desligou a sombra em algum momento. */
+  shadowsOff: boolean;
   apartmentFps: number | null;
   renderer: string;
   /** Troca de vista pelo seletor (ms), null quando não se aplica (ex.: um bloco só). */
@@ -182,7 +192,11 @@ const APARTMENT_TIMER = `new Promise((resolve) => {
   btn.click();
   const id = setInterval(() => {
     const m = performance.getEntriesByName('vidomo:apartment-ready');
-    if (m.length) { clearInterval(id); resolve(m[0].startTime - t0); }
+    const p = performance.getEntriesByName('vidomo:apartment-preview').filter((e) => e.startTime >= t0);
+    if (m.length) {
+      clearInterval(id);
+      resolve({ ready: m[0].startTime - t0, preview: p.length ? p[0].startTime - t0 : null });
+    }
     else if (performance.now() - t0 > 20000) { clearInterval(id); resolve(null); }
   }, 20);
 })`;
@@ -224,6 +238,11 @@ async function dragFps(page: Page): Promise<number> {
 async function measureOnce(browser: Browser, url: string, cpu: number): Promise<RunResult> {
   const context = await browser.createBrowserContext();
   const page = await context.newPage();
+  if (values.shadows !== 'auto') {
+    await page.evaluateOnNewDocument(
+      `globalThis.__VIDOMO_SHADOWS__ = ${JSON.stringify(values.shadows)};`,
+    );
+  }
   await page.emulate({
     viewport: { width: 360, height: 800, deviceScaleFactor: 2, isMobile: true, hasTouch: false },
     userAgent:
@@ -390,6 +409,7 @@ async function measureOnce(browser: Browser, url: string, cpu: number): Promise<
   // no botão e espera o modelo na tela.
   phase = 'apartment';
   let apartmentMs: number | null = null;
+  let apartmentPreviewMs: number | null = null;
   let apartmentFps: number | null = null;
   const unitUrl = new URL(url);
   unitUrl.searchParams.set('u', values.unit!);
@@ -400,12 +420,20 @@ async function measureOnce(browser: Browser, url: string, cpu: number): Promise<
   });
   // Tempo de leitura da ficha antes do toque (o pré-carregamento acontece aqui).
   await new Promise((r) => setTimeout(r, 2500));
-  apartmentMs = (await page.evaluate(APARTMENT_TIMER)) as number | null;
+  const apt = (await page.evaluate(APARTMENT_TIMER)) as {
+    ready: number;
+    preview: number | null;
+  } | null;
+  apartmentMs = apt?.ready ?? null;
+  apartmentPreviewMs = apt?.preview ?? null;
   if (apartmentMs !== null) {
     await new Promise((r) => setTimeout(r, 800));
     apartmentFps = await countFps(page, 3000);
   }
 
+  const shadowsOff = (await page.evaluate(
+    "performance.getEntriesByName('vidomo:shadows-off').length > 0",
+  )) as boolean;
   await Promise.all(pending);
   await context.close();
   return {
@@ -424,6 +452,8 @@ async function measureOnce(browser: Browser, url: string, cpu: number): Promise<
     floorInteriorsMs,
     floorFps,
     apartmentMs,
+    apartmentPreviewMs,
+    shadowsOff,
     apartmentFps,
     renderer: timing.renderer,
     towerSwitchMs,
@@ -471,7 +501,11 @@ async function main() {
             res.firstInteriorsMs !== null ? `maquetes 1ª ${sec(res.firstInteriorsMs)}` : null,
             res.floorInteriorsMs !== null ? `maquetes troca ${sec(res.floorInteriorsMs)}` : null,
             `andar ${res.floorFps.toFixed(0)} fps`,
+            res.apartmentPreviewMs !== null
+              ? `apartamento 1ª imagem ${sec(res.apartmentPreviewMs)}`
+              : null,
             res.apartmentMs !== null ? `apartamento ${sec(res.apartmentMs)}` : null,
+            res.shadowsOff ? 'sombra desligou' : null,
             res.apartmentFps !== null ? `${res.apartmentFps.toFixed(0)} fps` : null,
           ].filter(Boolean);
           console.error(
@@ -492,6 +526,7 @@ async function main() {
   console.log(`\nURL: ${url}`);
   console.log(`Navegador: ${executablePath}`);
   console.log(`GPU (WebGL): ${Object.values(report)[0]![0]!.renderer}`);
+  console.log(`Sombra: ${values.shadows}`);
   console.log(`Execuções por perfil: ${runs} (mediana)\n`);
   for (const [name, rs] of Object.entries(report)) {
     const med = (pick: (r: RunResult) => number) => median(rs.map(pick));
@@ -520,11 +555,14 @@ async function main() {
     console.log(`  Maquetes, 1ª entrada no andar: ${medOf((r) => r.firstInteriorsMs)}`);
     console.log(`  Maquetes, troca de andar:      ${medOf((r) => r.floorInteriorsMs)}`);
     console.log(`  fps girando no modo andar:     ${med((r) => r.floorFps).toFixed(0)}`);
-    console.log(`  "Ver apartamento" aberto:      ${medOf((r) => r.apartmentMs)}`);
+    console.log(`  "Ver apartamento", 1ª imagem:  ${medOf((r) => r.apartmentPreviewMs)}`);
+    console.log(`  "Ver apartamento" detalhado:   ${medOf((r) => r.apartmentMs)}`);
     const aptFps = rs.map((r) => r.apartmentFps).filter((x): x is number => x !== null);
     console.log(
       `  fps no "Ver apartamento":      ${aptFps.length ? median(aptFps).toFixed(0) : '—'}`,
     );
+    const off = rs.filter((r) => r.shadowsOff).length;
+    console.log(`  Sombra desligou (adaptativa):  ${off} de ${rs.length} execuções`);
   }
 }
 

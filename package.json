@@ -26,6 +26,7 @@
     "model:seed": "tsx scripts/seed-from-model.ts",
     "measure": "tsx scripts/measure-demo.ts",
     "model:compress": "tsx scripts/compress-model.ts",
+    "model:gltf-validate": "tsx scripts/gltf-validate.ts",
     "demo:admin": "tsx scripts/demo-admin.ts",
     "webhook:receive": "tsx scripts/webhook-receiver.ts",
     "test:remote": "vitest run --config supabase/vitest.remote.config.ts"

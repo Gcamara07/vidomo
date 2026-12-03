@@ -2,6 +2,7 @@
 import { Document, NodeIO, type Material, type Mesh } from '@gltf-transform/core';
 import { ALL_EXTENSIONS, EXTMeshoptCompression } from '@gltf-transform/extensions';
 import { dedup, prune, quantize, reorder } from '@gltf-transform/functions';
+import draco3d from 'draco3dgltf';
 import { MeshoptDecoder, MeshoptEncoder } from 'meshoptimizer';
 import { floorObjectKey, unitObjectKey } from '@vidomo/viewer/naming';
 import { boxArrays } from './box';
@@ -119,11 +120,20 @@ export function buildDocument(): Document {
   return doc;
 }
 
+/**
+ * Leitura e escrita de GLB: Meshopt (codificar e decodificar) e Draco (só decodificar: os
+ * scripts leem os GLBs com KHR_draco_mesh_compression, como os interiores e os detalhes).
+ */
 export async function createIO(): Promise<NodeIO> {
-  await Promise.all([MeshoptEncoder.ready, MeshoptDecoder.ready]);
+  const [dracoDecoder] = await Promise.all([
+    draco3d.createDecoderModule(),
+    MeshoptEncoder.ready,
+    MeshoptDecoder.ready,
+  ]);
   return new NodeIO().registerExtensions(ALL_EXTENSIONS).registerDependencies({
     'meshopt.encoder': MeshoptEncoder,
     'meshopt.decoder': MeshoptDecoder,
+    'draco3d.decoder': dracoDecoder,
   });
 }
 

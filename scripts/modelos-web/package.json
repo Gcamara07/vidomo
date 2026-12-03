@@ -1,0 +1,12 @@
+{
+  "name": "vidomo-webopt",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@gltf-transform/core": "4.5.1",
+    "@gltf-transform/extensions": "4.5.1",
+    "@gltf-transform/functions": "4.5.1",
+    "draco3dgltf": "1.5.9",
+    "sharp": "0.33.5"
+  }
+}

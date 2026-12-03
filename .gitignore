@@ -50,3 +50,8 @@ modelos/referencias-blocos/
 modelos/referencias-interior/
 modelos/referencias-jda/
 supabase/seeds/local/
+
+# Modelos: arquivos de teste e de trabalho (assets de terceiros nunca vão para o git; só os GLBs finais em modelos/)
+modelos/teste/
+modelos/biblioteca/
+modelos/referencias-estilo/

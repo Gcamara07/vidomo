@@ -4,10 +4,20 @@
  * (o mesmo do prédio) + object_key da unidade + cômodos; saída = eventos.
  *
  * - O GLB detalhado do tipo (manifest.interiors[tipo].detailUrl) só baixa aqui, ao abrir.
+ * - Progressivo: se o GLB simples do tipo já foi lido (maquete do modo andar) — ou termina de
+ *   ler antes do detalhado, quando o modo andar já o tinha pedido —, ele aparece com o mesmo
+ *   encaixe e a mesma câmera (marca 'vidomo:apartment-preview'), e o detalhado entra no lugar
+ *   dele, pronto, no mesmo quadro em que o simples sai (onReady). Nunca baixa nada só para a
+ *   prévia: sem o simples pedido (link direto), espera o detalhado.
  * - Unidade espelhada ou girada aparece como ela é: o encaixe sai da caixa UNIT__ dela no
  *   GLB do prédio (já em cache na página), como no modo andar (fit.ts).
- * - Sem fotorrealismo: cores chapadas com sombreado simples gravado, contorno técnico, fundo
- *   Papel com grade milimetrada.
+ * - Cores e texturas do GLB chapadas, com sombreado simples gravado (os móveis assados já
+ *   trazem a luz), contorno técnico na arquitetura, fundo Papel com grade milimetrada. Pisos
+ *   com a textura do arquivo (sem tingimento de status).
+ * - Luz: quando o prédio tem luz (extras.vidomo_luz = "sol" no GLB leve, já em cache, ou o de
+ *   detalhes marcou), o acervo (KIT_*) recebe o mesmo sol e céu do condomínio, com um céu um
+ *   pouco mais forte, sem sombra. Paredes, corte, pisos, móveis assados, vidros e IMP_*
+ *   continuam chapados.
  * - Etiquetas em HTML sobre o canvas (nome em Inter, área em IBM Plex Mono, Nanquim com texto
  *   Papel), posicionadas a cada quadro sem se sobrepor nem sair da tela (labels.ts).
  * - Giro automático lento (autoRotate, controlado pelo app); arrastar gira, a pinça aproxima,
@@ -18,24 +28,38 @@ import { Canvas, useFrame, useThree } from '@react-three/fiber';
 import {
   Component,
   Suspense,
+  useCallback,
   useEffect,
   useLayoutEffect,
   useMemo,
   useRef,
+  useState,
+  useSyncExternalStore,
   type CSSProperties,
   type ReactNode,
 } from 'react';
-import { Box3, DoubleSide, MeshBasicMaterial, Vector3, type PerspectiveCamera } from 'three';
+import { DoubleSide, MeshBasicMaterial, Vector3, type PerspectiveCamera } from 'three';
 import type { OrbitControls as OrbitControlsImpl } from 'three-stdlib';
 import { mergeBatch } from './batch';
 import { computeFraming } from './camera';
 import { BatchEdges } from './edges';
-import { applyFit } from './fit';
-import { extractInterior, INTERIOR_CUT_HEIGHT, placeInterior, unitFitFromModel } from './interior';
+import { DRACO } from './draco';
+import { applyFit, type PlanRect } from './fit';
+import {
+  extractInterior,
+  INTERIOR_CUT_HEIGHT,
+  loadedInterior,
+  placeInterior,
+  subscribeLoadedInteriors,
+  unitFitFromModel,
+  type InteriorSource,
+} from './interior';
+import { interiorLitMaterial, interiorMaterial, newLitSolidMaterial } from './InteriorLayer';
+import { ApartmentLights, useLitModel } from './Lighting';
 import { layoutLabels } from './labels';
 import { extractBuilding } from './scene-model';
 import { BRAND, PAPER_BACKGROUND } from './styles';
-import type { ViewerManifest } from './types';
+import type { Vec3, ViewerManifest } from './types';
 
 /** Cômodo: nome, área (m²) e posição da etiqueta nas coordenadas do interior (Blender). */
 export interface RoomLabel {
@@ -139,6 +163,20 @@ export function ApartmentViewer({
   );
 }
 
+/** Encaixe da unidade (matriz) e a caixa dela, pelo GLB do prédio (já em cache na página). */
+interface UnitFit {
+  matrix: number[];
+  rect: PlanRect | null;
+}
+
+/** Enquadramento: deslocamento (centro da unidade na origem) e limites da câmera. */
+interface Frame {
+  offset: Vec3;
+  bounds: { min: Vec3; max: Vec3 };
+}
+
+const IDENTITY = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+
 function Apartment({
   manifest,
   unitKey,
@@ -160,52 +198,153 @@ function Apartment({
   const ref = typeKey ? manifest.interiors?.[typeKey] : undefined;
   if (!ref?.detailUrl) throw new Error(`a unidade ${unitKey} não tem interior detalhado`);
 
-  // O prédio já está no cache do useGLTF (mesma URL da página); o interior baixa agora.
-  const building = useGLTF(manifest.modelUrl, false, true);
-  const detail = useGLTF(ref.detailUrl, false, true);
+  // O prédio já está no cache do useGLTF (mesma URL da página).
+  const building = useGLTF(manifest.modelUrl, DRACO.path, true);
   const prefixesKey = JSON.stringify(manifest.objectKeyPrefixes ?? {});
-  const placed = useMemo(() => {
+  const fit = useMemo((): UnitFit => {
     const model = extractBuilding(building.scene, manifest.objectKeyPrefixes);
     const found = unitFitFromModel(model, unitKey, ref.referenceUnit);
     if (!found) {
       console.warn(`[viewer] sem encaixe para ${unitKey}: mostrando o interior como modelado.`);
     }
-    const matrix = found?.fit.matrix ?? [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
-    const geometry = placeInterior(extractInterior(detail.scene), matrix);
-    // Centro da unidade na origem, piso em y = 0 (sem encaixe: o centro do próprio modelo).
-    const rect = found?.rect;
-    let offset: [number, number, number];
-    if (rect) {
-      offset = [-rect.center[0], -rect.base, -rect.center[1]];
-    } else {
-      const b = new Box3().setFromArray(geometry.solid.position);
-      const c = b.getCenter(new Vector3());
-      offset = [-c.x, -b.min.y, -c.z];
-    }
-    return { geometry, matrix, offset };
+    return { matrix: found?.fit.matrix ?? IDENTITY, rect: found?.rect ?? null };
     // eslint-disable-next-line react-hooks/exhaustive-deps -- prefixesKey cobre o objeto
-  }, [building.scene, detail.scene, unitKey, ref.referenceUnit, prefixesKey]);
+  }, [building.scene, unitKey, ref.referenceUnit, prefixesKey]);
 
+  // Progressivo: o interior simples do tipo, se já está na memória (maquete do modo andar) ou
+  // chega antes do detalhado (o modo andar já tinha pedido), aparece com o mesmo encaixe e a
+  // mesma câmera; o detalhado entra no lugar dele quando terminar de baixar e decodificar
+  // (mesmo commit: um sai e o outro entra no mesmo quadro). Nada é baixado para a prévia.
+  const simpleUrl = ref.simpleUrl;
+  const preview = useSyncExternalStore(
+    subscribeLoadedInteriors,
+    () => loadedInterior(simpleUrl),
+    () => undefined,
+  );
+  // Luz quando o prédio tem luz: o GLB leve (já lido) pede, ou o de detalhes marcou ao ler.
+  const detailLit = useLitModel(manifest.detailModelUrl);
+  const lit =
+    (building.scene.userData as { vidomo_luz?: unknown }).vidomo_luz === 'sol' || detailLit;
+  // Enquadramento do primeiro modelo mostrado; o detalhado não reenquadra.
+  const [frame, setFrame] = useState<Frame | null>(null);
+  const onFrame = useCallback((f: Frame) => setFrame((prev) => prev ?? f), []);
+  const onPreviewShown = useCallback(() => {
+    performance.mark('vidomo:apartment-preview');
+  }, []);
+
+  // Pontos das etiquetas (mundo), pelo mesmo encaixe; Blender (x, y) → viewer (x, −y).
+  const anchors = useMemo(
+    () =>
+      frame
+        ? rooms.map((r) => {
+            const p = applyFit(fit.matrix, [r.x, LABEL_HEIGHT, -r.y]);
+            return new Vector3(p[0] + frame.offset[0], LABEL_HEIGHT, p[2] + frame.offset[2]);
+          })
+        : null,
+    [rooms, fit, frame],
+  );
+
+  return (
+    <>
+      {lit && <ApartmentLights />}
+      {frame && (
+        <ApartmentCamera bounds={frame.bounds} autoRotate={autoRotate} onInteract={onInteract} />
+      )}
+      <Suspense
+        fallback={
+          preview ? (
+            <ApartmentModel
+              source={preview}
+              lit={lit}
+              fit={fit}
+              frame={frame}
+              onFrame={onFrame}
+              onShown={onPreviewShown}
+            />
+          ) : null
+        }
+      >
+        <DetailedApartment
+          url={ref.detailUrl}
+          lit={lit}
+          fit={fit}
+          frame={frame}
+          onFrame={onFrame}
+          onShown={onReady}
+        />
+      </Suspense>
+      {anchors && <RoomLabels anchors={anchors} rooms={rooms} labelEls={labelEls} />}
+    </>
+  );
+}
+
+interface ModelProps {
+  /** Acervo (KIT_*) com luz (Lambert). */
+  lit: boolean;
+  fit: UnitFit;
+  frame: Frame | null;
+  onFrame: (f: Frame) => void;
+  /** Modelo na tela (depois do primeiro quadro com ele). */
+  onShown?: () => void;
+}
+
+/** Interior detalhado: baixa (e decodifica) aqui; suspende até ficar pronto. */
+function DetailedApartment({ url, ...props }: ModelProps & { url: string }) {
+  const detail = useGLTF(url, DRACO.path, true);
+  const source = useMemo(() => extractInterior(detail.scene), [detail.scene]);
+  return <ApartmentModel source={source} {...props} />;
+}
+
+/** Um interior (simples ou detalhado) encaixado na unidade. */
+function ApartmentModel({
+  source,
+  lit,
+  fit,
+  frame,
+  onFrame,
+  onShown,
+}: ModelProps & { source: InteriorSource }) {
   const meshes = useMemo(() => {
+    const geometry = placeInterior(source, fit.matrix, { texturedFloors: true, lighting: lit });
     const solid = mergeBatch([
-      { key: 'solid', arrays: placed.geometry.solid },
-      { key: 'floor', arrays: placed.geometry.floor },
+      { key: 'solid', arrays: geometry.solid },
+      { key: 'floor', arrays: geometry.floor },
     ]);
-    const glass = mergeBatch([{ key: 'glass', arrays: placed.geometry.glass }]);
+    const litSolid =
+      geometry.litSolid.position.length > 0
+        ? mergeBatch([{ key: 'luz', arrays: geometry.litSolid }]).geometry
+        : null;
+    litSolid?.computeVertexNormals();
+    const glass = mergeBatch([{ key: 'glass', arrays: geometry.glass }]);
+    const textured = geometry.textured.map((t) => {
+      const g = mergeBatch([{ key: 'textured', arrays: t.arrays }]).geometry;
+      if (t.lit) g.computeVertexNormals();
+      return {
+        key: `${t.material.uuid}|${t.lit ? 'luz' : ''}`,
+        material: t.lit ? interiorLitMaterial(t.material) : interiorMaterial(t.material),
+        geometry: g,
+      };
+    });
+    const b = solid.geometry.boundingBox!.clone();
+    if (litSolid) b.union(litSolid.boundingBox!);
+    for (const t of textured) b.union(t.geometry.boundingBox!);
+    // Centro da unidade na origem, piso em y = 0 (sem encaixe: o centro do próprio modelo).
+    const r = fit.rect;
+    const c = b.getCenter(new Vector3());
+    const offset: Vec3 = r ? [-r.center[0], -r.base, -r.center[1]] : [-c.x, -b.min.y, -c.z];
     // Limites da câmera pelo apartamento inteiro (com a varanda).
-    solid.geometry.computeBoundingBox();
-    const b = solid.geometry.boundingBox!;
-    const o = placed.offset;
     const bounds = {
-      min: [b.min.x + o[0], b.min.y + o[1], b.min.z + o[2]] as [number, number, number],
-      max: [b.max.x + o[0], b.max.y + o[1], b.max.z + o[2]] as [number, number, number],
+      min: [b.min.x + offset[0], b.min.y + offset[1], b.min.z + offset[2]] as Vec3,
+      max: [b.max.x + offset[0], b.max.y + offset[1], b.max.z + offset[2]] as Vec3,
     };
-    return { solid, glass, bounds };
-  }, [placed]);
+    return { solid, litSolid, glass, textured, frame: { offset, bounds } };
+  }, [source, fit, lit]);
   useEffect(
     () => () => {
       meshes.solid.geometry.dispose();
+      meshes.litSolid?.dispose();
       meshes.glass.geometry.dispose();
+      for (const t of meshes.textured) t.geometry.dispose();
     },
     [meshes],
   );
@@ -222,45 +361,38 @@ function Apartment({
       depthWrite: false,
       side: DoubleSide,
     });
-    return { solid, glass };
+    return { solid, litSolid: newLitSolidMaterial(), glass };
   }, []);
   useEffect(
     () => () => {
       materials.solid.dispose();
+      materials.litSolid.dispose();
       materials.glass.dispose();
     },
     [materials],
   );
 
-  // Pontos das etiquetas (mundo), pelo mesmo encaixe; Blender (x, y) → viewer (x, −y).
-  const anchors = useMemo(
-    () =>
-      rooms.map((r) => {
-        const p = applyFit(placed.matrix, [r.x, LABEL_HEIGHT, -r.y]);
-        return new Vector3(p[0] + placed.offset[0], LABEL_HEIGHT, p[2] + placed.offset[2]);
-      }),
-    [rooms, placed],
-  );
-
-  const onReadyRef = useRef(onReady);
+  // Antes da pintura: a câmera já sai enquadrada no primeiro quadro.
+  useLayoutEffect(() => onFrame(meshes.frame), [meshes, onFrame]);
+  const onShownRef = useRef(onShown);
   useLayoutEffect(() => {
-    onReadyRef.current = onReady;
+    onShownRef.current = onShown;
   });
   useEffect(() => {
-    const id = requestAnimationFrame(() => onReadyRef.current?.());
+    const id = requestAnimationFrame(() => onShownRef.current?.());
     return () => cancelAnimationFrame(id);
   }, [meshes]);
 
   return (
-    <>
-      <ApartmentCamera bounds={meshes.bounds} autoRotate={autoRotate} onInteract={onInteract} />
-      <group position={placed.offset}>
-        <mesh geometry={meshes.solid.geometry} material={materials.solid} />
-        <BatchEdges positions={meshes.solid.edges} color={BRAND.musgo} clip={null} opacity={0.45} />
-        <mesh geometry={meshes.glass.geometry} material={materials.glass} renderOrder={3} />
-      </group>
-      <RoomLabels anchors={anchors} rooms={rooms} labelEls={labelEls} />
-    </>
+    <group position={(frame ?? meshes.frame).offset}>
+      <mesh geometry={meshes.solid.geometry} material={materials.solid} />
+      {meshes.litSolid && <mesh geometry={meshes.litSolid} material={materials.litSolid} />}
+      {meshes.textured.map((t) => (
+        <mesh key={t.key} geometry={t.geometry} material={t.material} />
+      ))}
+      <BatchEdges positions={meshes.solid.edges} color={BRAND.musgo} clip={null} opacity={0.45} />
+      <mesh geometry={meshes.glass.geometry} material={materials.glass} renderOrder={3} />
+    </group>
   );
 }
 

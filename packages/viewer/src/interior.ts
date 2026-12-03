@@ -5,11 +5,22 @@
  * Objetos do GLB: VIS__INT<tipo>_<MATERIAL> (um por material). Papéis:
  *  - PISO, MADEIRA_PISO e MOLHADO: pisos, tingidos pelo status da unidade (a varanda não);
  *  - VIDRO: guarda-corpo e vidros, semitransparente;
- *  - o resto (paredes, corte, móveis, pisos de madeira e molhados, varanda): cor do próprio
- *    material, com um sombreado simples já gravado nas cores (sem luz em tempo real).
+ *  - o resto (paredes, corte, móveis, varanda): cor do próprio material, com um sombreado
+ *    simples já gravado nas cores (sem luz em tempo real).
+ *
+ * Peças com textura, recorte (MASK) ou transparência (BLEND) — móveis assados
+ * (VIS__INT<tipo>_MOVEIS_ASSADOS), objetos do acervo (VIS__INT<tipo>_KIT_<nome>_<n>), deck —
+ * ficam com o material do GLB (chapado), num lote por material; o sombreado entra nas cores
+ * por vértice (menos nos móveis assados, que já trazem a luz na textura). Acervo e móveis
+ * assados não têm contorno técnico (só a arquitetura tem).
+ *
+ * Luz (só em modelos com luz — extras.vidomo_luz = "sol" na cena do GLB): o acervo (KIT_*)
+ * recebe sol e céu (Lambert, sem sombra projetada) em vez do sombreado gravado. Paredes,
+ * corte, pisos tingidos, móveis assados, vidros e IMP_* continuam sem luz.
  */
-import { Color, Matrix4, Vector3, type Object3D } from 'three';
+import { Color, Matrix4, Vector3, type Material, type Object3D } from 'three';
 import { partArrays, type PartArrays } from './batch';
+import { isAlphaMaterial, isUnlitSource } from './materials';
 import {
   exteriorSides,
   fitInterior,
@@ -26,10 +37,19 @@ export type InteriorRole = 'floor' | 'glass' | 'solid';
 
 export interface InteriorPart {
   role: InteriorRole;
-  /** Vértices e contorno no referencial do interior (antes do encaixe). */
+  /** Vértices, UVs do arquivo e contorno no referencial do interior (antes do encaixe). */
   arrays: PartArrays;
   /** Cor do material (espaço linear). */
   color: Color;
+  /**
+   * Material do GLB, quando a peça precisa dele (textura, recorte ou transparência); sem ele,
+   * a peça entra no lote de cor por vértice.
+   */
+  material?: Material | null;
+  /** Sombreado gravado nas cores (padrão true; os móveis assados já trazem a luz). */
+  shade?: boolean;
+  /** Pode receber luz em tempo real (acervo, KIT_*), quando o modelo tem luz. */
+  lit?: boolean;
 }
 
 export interface InteriorSource {
@@ -48,29 +68,95 @@ export function interiorRole(name: string): InteriorRole {
   return 'solid';
 }
 
+/** Acervo (VIS__INTA_KIT_SOFA_0) e móveis assados: sem contorno técnico. */
+const NO_OUTLINE = /^VIS__INT[A-Z0-9]*_(KIT_|MOVEIS_ASSADOS$)/;
+/** Móveis com a luz assada na textura: sem sombreado gravado. */
+const BAKED = /^VIS__INT[A-Z0-9]*_MOVEIS_ASSADOS$/;
+/** Recebe luz quando o modelo tem luz: só o acervo (paredes e corte ficam chapados). */
+const LIT = /^VIS__INT[A-Z0-9]*_KIT_.+$/;
+
+/** O material do GLB importa (textura, recorte, transparência)? */
+function needsMaterial(m: Material | null): boolean {
+  return !!m && (!!(m as Material & { map?: unknown }).map || isAlphaMaterial(m));
+}
+
+/**
+ * Interiores simples já lidos (modo andar), por URL: o "Ver apartamento" mostra o simples na
+ * hora enquanto o detalhado carrega. Só o que já está na memória (cache do useGLTF).
+ */
+const loadedInteriors = new Map<string, InteriorSource>();
+const interiorListeners = new Set<() => void>();
+export function rememberInterior(url: string, source: InteriorSource) {
+  if (loadedInteriors.get(url) === source) return;
+  loadedInteriors.set(url, source);
+  for (const l of interiorListeners) l();
+}
+export function loadedInterior(url: string | undefined): InteriorSource | undefined {
+  return url ? loadedInteriors.get(url) : undefined;
+}
+/** Avisa quando um interior simples termina de ler (useSyncExternalStore). */
+export function subscribeLoadedInteriors(listener: () => void): () => void {
+  interiorListeners.add(listener);
+  return () => interiorListeners.delete(listener);
+}
+
 /** Lê o GLB simples de um tipo (uma vez por tipo; reaproveitado entre unidades e andares). */
 export function extractInterior(root: Object3D): InteriorSource {
   const model = extractBuilding(root);
   const parts: InteriorPart[] = [];
   for (const p of [...model.structure, ...model.floors, ...model.units]) {
     const src = p.sourceMaterial as (typeof p.sourceMaterial & { color?: Color }) | null;
+    const role = interiorRole(p.name);
+    const material = role !== 'glass' && needsMaterial(src) ? src : null;
+    const outline = !NO_OUTLINE.test(p.name) && !isAlphaMaterial(src);
     parts.push({
-      role: interiorRole(p.name),
-      arrays: partArrays(p.geometry, p.matrix, 30),
+      role,
+      arrays: partArrays(p.geometry, p.matrix, outline ? 30 : null),
       color: src?.color ? src.color.clone() : new Color('#cccccc'),
+      material,
+      shade: !BAKED.test(p.name),
+      lit: role === 'solid' && LIT.test(p.name) && !(src && isUnlitSource(src)),
     });
   }
   return { parts };
 }
 
+/**
+ * Peças de um mesmo material do GLB, já encaixadas: posição + UV do arquivo + sombreado
+ * gravado nas cores; com luz (`lit`), sem cor por vértice (a luz faz o sombreado).
+ */
+export interface InteriorMaterialArrays {
+  material: Material;
+  arrays: PartArrays;
+  lit: boolean;
+}
+
 /** Geometria de uma unidade, já encaixada (coordenadas de mundo). */
 export interface InteriorUnitGeometry {
-  /** Paredes, corte, móveis etc.: posição + cor (sombreado gravado). */
+  /**
+   * Paredes, corte, móveis sem textura etc.: posição + cor (sombreado gravado). O contorno
+   * de todas as peças com contorno (inclusive vidros e texturizadas) fica aqui.
+   */
   solid: PartArrays;
+  /** Com luz: acervo sem textura, posição + cor do material (sem sombreado gravado). */
+  litSolid: PartArrays;
   /** Vidros: só posição. */
   glass: PartArrays;
   /** Pisos: posição + UV em metros (hachura) + cor própria (piso esmaecido, neutro). */
   floor: PartArrays;
+  /** Peças com material próprio (textura, recorte, transparência), uma entrada por material. */
+  textured: InteriorMaterialArrays[];
+}
+
+export interface PlaceInteriorOptions {
+  /**
+   * Pisos com textura saem de `floor` e entram em `textured` (Ver apartamento: sem
+   * tingimento de status, o piso aparece como foi modelado). Padrão false (modo andar: o
+   * piso é tingido pelo status).
+   */
+  texturedFloors?: boolean;
+  /** Modelo com luz: o acervo vai para `litSolid` / `textured` com `lit`. */
+  lighting?: boolean;
 }
 
 const tmp = new Vector3();
@@ -85,11 +171,16 @@ function shadeOf(n: Vector3): number {
   return Math.abs(n.x) > Math.abs(n.z) ? 0.66 : 0.8;
 }
 
+/**
+ * Cor por vértice: 'shaded' = cor do material × sombreado; 'flat' = cor do material;
+ * 'shade' = só o sombreado (a cor e a textura ficam no material); 'none' = sem cor.
+ * UV: 'metric' = x, z do mundo (hachura); 'source' = UV do arquivo (textura).
+ */
 function transformArrays(
   parts: InteriorPart[],
   m: Matrix4,
-  mode: 'shaded' | 'flat' | 'none',
-  withUv: boolean,
+  mode: 'shaded' | 'flat' | 'shade' | 'none',
+  uvMode: 'metric' | 'source' | 'none',
 ): PartArrays {
   let verts = 0;
   let edgeFloats = 0;
@@ -99,7 +190,7 @@ function transformArrays(
   }
   const position = new Float32Array(verts * 3);
   const color = mode === 'none' ? null : new Float32Array(verts * 3);
-  const uv = withUv ? new Float32Array(verts * 2) : null;
+  const uv = uvMode === 'none' ? null : new Float32Array(verts * 2);
   const edges = new Float32Array(edgeFloats);
   // Espelho inverte a ordem dos vértices: troca dois deles para a face continuar de frente.
   const flip = m.determinant() < 0;
@@ -112,15 +203,23 @@ function transformArrays(
       const j = flip && i % 3 !== 0 ? i + (i % 3 === 1 ? 1 : -1) : i;
       tmp.fromArray(src, j * 3).applyMatrix4(m);
       tmp.toArray(position, (vo + i) * 3);
-      if (uv) {
+      if (uv && uvMode === 'metric') {
         uv[(vo + i) * 2] = tmp.x;
         uv[(vo + i) * 2 + 1] = tmp.z;
+      } else if (uv) {
+        const su = p.arrays.uv;
+        uv[(vo + i) * 2] = su ? su[j * 2]! : 0;
+        uv[(vo + i) * 2 + 1] = su ? su[j * 2 + 1]! : 0;
       }
     }
     if (color) {
+      const shaded = (mode === 'shaded' || mode === 'shade') && p.shade !== false;
+      const r = mode === 'shade' ? 1 : p.color.r;
+      const g = mode === 'shade' ? 1 : p.color.g;
+      const bl = mode === 'shade' ? 1 : p.color.b;
       for (let t = 0; t < n; t += 3) {
         let s = 1;
-        if (mode === 'shaded') {
+        if (shaded) {
           a.fromArray(position, (vo + t) * 3);
           b.fromArray(position, (vo + t + 1) * 3);
           c.fromArray(position, (vo + t + 2) * 3);
@@ -128,9 +227,9 @@ function transformArrays(
         }
         for (let k = 0; k < 3; k++) {
           const o = (vo + t + k) * 3;
-          color[o] = p.color.r * s;
-          color[o + 1] = p.color.g * s;
-          color[o + 2] = p.color.b * s;
+          color[o] = r * s;
+          color[o + 1] = g * s;
+          color[o + 2] = bl * s;
         }
       }
     }
@@ -149,20 +248,54 @@ function transformArrays(
 export function placeInterior(
   source: InteriorSource,
   fitMatrix: readonly number[],
+  options: PlaceInteriorOptions = {},
 ): InteriorUnitGeometry {
   const m = new Matrix4().fromArray(fitMatrix as number[]);
-  const by = (role: InteriorRole) => source.parts.filter((p) => p.role === role);
-  const solid = transformArrays(by('solid'), m, 'shaded', false);
-  const glass = transformArrays(by('glass'), m, 'none', false);
-  const floor = transformArrays(by('floor'), m, 'flat', true);
-  // O contorno do vidro vai junto com o das peças sólidas (um conjunto de linhas só).
-  const edges = new Float32Array(solid.edges.length + glass.edges.length);
-  edges.set(solid.edges, 0);
-  edges.set(glass.edges, solid.edges.length);
+  const own = (p: InteriorPart) =>
+    !!p.material && (p.role === 'solid' || (p.role === 'floor' && !!options.texturedFloors));
+  const lit = (p: InteriorPart) => !!options.lighting && !!p.lit;
+  const by = (role: InteriorRole) => source.parts.filter((p) => p.role === role && !own(p));
+  const solid = transformArrays(
+    by('solid').filter((p) => !lit(p)),
+    m,
+    'shaded',
+    'none',
+  );
+  const litSolid = transformArrays(by('solid').filter(lit), m, 'flat', 'none');
+  const glass = transformArrays(by('glass'), m, 'none', 'none');
+  const floor = transformArrays(by('floor'), m, 'flat', 'metric');
+  // Um lote por material do GLB e luz (a ordem dos materiais segue a do arquivo).
+  const byMaterial = new Map<string, InteriorPart[]>();
+  for (const p of source.parts) {
+    if (!own(p)) continue;
+    const key = `${p.material!.uuid}|${lit(p)}`;
+    const list = byMaterial.get(key);
+    if (list) list.push(p);
+    else byMaterial.set(key, [p]);
+  }
+  const textured = [...byMaterial.values()].map((parts) => {
+    const withLight = lit(parts[0]!);
+    return {
+      material: parts[0]!.material!,
+      arrays: transformArrays(parts, m, withLight ? 'none' : 'shade', 'source'),
+      lit: withLight,
+    };
+  });
+  // Os contornos (vidro e texturizadas inclusive) vão num conjunto de linhas só.
+  const all = [solid.edges, litSolid.edges, glass.edges, ...textured.map((t) => t.arrays.edges)];
+  const edges = new Float32Array(all.reduce((n, e) => n + e.length, 0));
+  let o = 0;
+  for (const e of all) {
+    edges.set(e, o);
+    o += e.length;
+  }
+  const none = new Float32Array(0);
   return {
     solid: { ...solid, edges },
-    glass: { ...glass, edges: new Float32Array(0) },
-    floor: { ...floor, edges: new Float32Array(0) },
+    litSolid: { ...litSolid, edges: none },
+    glass: { ...glass, edges: none },
+    floor: { ...floor, edges: none },
+    textured: textured.map((t) => ({ ...t, arrays: { ...t.arrays, edges: none } })),
   };
 }
 

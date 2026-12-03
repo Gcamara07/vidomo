@@ -1,6 +1,20 @@
-import { DoubleSide, MeshBasicMaterial, MeshStandardMaterial, Vector3 } from 'three';
+import {
+  DoubleSide,
+  MeshBasicMaterial,
+  MeshLambertMaterial,
+  MeshStandardMaterial,
+  Texture,
+  Vector3,
+} from 'three';
 import { describe, expect, it } from 'vitest';
-import { createClipPlanes, setClipRange, toFlatMaterial } from './materials';
+import {
+  createClipPlanes,
+  isAlphaMaterial,
+  isUnlitSource,
+  setClipRange,
+  toFlatMaterial,
+  toLitMaterial,
+} from './materials';
 
 describe('planos de corte por altura', () => {
   // three recorta o que fica com distância negativa ao plano.
@@ -44,5 +58,36 @@ describe('toFlatMaterial', () => {
     // Não compartilha a cor com o original (mudar um não muda o outro).
     flat.color.set('#000000');
     expect(src.color.getHexString()).toBe('7fb7c9');
+  });
+
+  it('preserva o recorte (MASK) e o depthWrite da transparência (BLEND)', () => {
+    const mask = new MeshBasicMaterial({ name: 'IMP_ARVORE', alphaTest: 0.5 });
+    expect(toFlatMaterial(mask).alphaTest).toBe(0.5);
+    expect(isAlphaMaterial(mask)).toBe(true);
+    const blend = new MeshStandardMaterial({ transparent: true, depthWrite: false });
+    const flat = toFlatMaterial(blend);
+    expect(flat.transparent).toBe(true);
+    expect(flat.depthWrite).toBe(false);
+    expect(isAlphaMaterial(blend)).toBe(true);
+    expect(isAlphaMaterial(new MeshStandardMaterial())).toBe(false);
+  });
+});
+
+describe('luz (Lambert) e materiais sem luz', () => {
+  it('toLitMaterial: Lambert com a mesma cor, textura e recorte', () => {
+    const map = new Texture();
+    const src = new MeshStandardMaterial({ color: '#E6DFD2', map, alphaTest: 0.5 });
+    const lit = toLitMaterial(src);
+    expect(lit).toBeInstanceOf(MeshLambertMaterial);
+    expect(lit.color.getHexString()).toBe('e6dfd2');
+    expect(lit.map).toBe(map);
+    expect(lit.alphaTest).toBe(0.5);
+  });
+
+  it('sem luz por natureza: KHR_materials_unlit (MeshBasicMaterial) e IMP_*', () => {
+    expect(isUnlitSource(new MeshBasicMaterial())).toBe(true);
+    expect(isUnlitSource(new MeshStandardMaterial({ name: 'IMP_ARVORE_A' }))).toBe(true);
+    expect(isUnlitSource(new MeshStandardMaterial({ name: 'EXT_GRAMA' }))).toBe(false);
+    expect(isUnlitSource(null)).toBe(false);
   });
 });

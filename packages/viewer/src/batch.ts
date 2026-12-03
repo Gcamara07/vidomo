@@ -26,11 +26,32 @@ export interface PartArrays {
 
 const v = new Vector3();
 
-/** Expande a geometria (sem índice) e aplica a matriz; contorno pelo mesmo limiar do drei. */
+/**
+ * Contorno no referencial da geometria, por limiar. Malhas compartilhadas (a mesma geometria
+ * em vários objetos) calculam o contorno uma vez só.
+ */
+const edgeCache = new WeakMap<BufferGeometry, Map<number, Float32Array>>();
+function localEdges(geometry: BufferGeometry, threshold: number): Float32Array {
+  let byThreshold = edgeCache.get(geometry);
+  if (!byThreshold) edgeCache.set(geometry, (byThreshold = new Map()));
+  let out = byThreshold.get(threshold);
+  if (!out) {
+    const eg = new EdgesGeometry(geometry, threshold);
+    out = (eg.getAttribute('position').array as Float32Array).slice();
+    eg.dispose();
+    byThreshold.set(threshold, out);
+  }
+  return out;
+}
+
+/**
+ * Expande a geometria (sem índice) e aplica a matriz; contorno pelo mesmo limiar do drei
+ * (null = sem contorno: recortes, transparências, peças de acervo).
+ */
 export function partArrays(
   geometry: BufferGeometry,
   matrix: Matrix4,
-  edgeThreshold: number,
+  edgeThreshold: number | null,
 ): PartArrays {
   const pos = geometry.getAttribute('position');
   const uvAttr = geometry.getAttribute('uv');
@@ -56,16 +77,14 @@ export function partArrays(
       color[i * 3 + 2] = colorAttr.getZ(vi);
     }
   }
-  const eg = new EdgesGeometry(geometry, edgeThreshold);
-  const ep = eg.getAttribute('position');
-  const edges = new Float32Array(ep.count * 3);
-  for (let i = 0; i < ep.count; i++) {
-    v.fromBufferAttribute(ep, i).applyMatrix4(matrix);
-    edges[i * 3] = v.x;
-    edges[i * 3 + 1] = v.y;
-    edges[i * 3 + 2] = v.z;
+  const local = edgeThreshold === null ? null : localEdges(geometry, edgeThreshold);
+  const edges = new Float32Array(local ? local.length : 0);
+  for (let i = 0; i < edges.length; i += 3) {
+    v.fromArray(local!, i).applyMatrix4(matrix);
+    edges[i] = v.x;
+    edges[i + 1] = v.y;
+    edges[i + 2] = v.z;
   }
-  eg.dispose();
   return { position, uv, color, edges };
 }
 

@@ -20,6 +20,8 @@ export default tseslint.config(
       '**/coverage/**',
       '**/next-env.d.ts',
       'scripts/out/**',
+      // Decodificador do Draco copiado do three (three/examples/jsm/libs/draco/gltf).
+      'apps/web/public/draco/**',
       'supabase/.temp/**',
     ],
   },

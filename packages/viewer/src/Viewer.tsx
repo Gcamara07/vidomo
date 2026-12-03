@@ -45,6 +45,7 @@ import {
   DoubleSide,
   Mesh,
   MeshBasicMaterial,
+  MeshLambertMaterial,
   Vector3,
   type BufferGeometry,
   type Color,
@@ -90,17 +91,23 @@ import {
   INTERIOR_BUILDING_CUT,
   extractInterior,
   placeInterior,
+  rememberInterior,
   type InteriorSource,
   type InteriorUnitGeometry,
 } from './interior';
+import { DRACO } from './draco';
+import { markLitModel, SunLight, type ShadowMode } from './Lighting';
 import { InteriorLayer, type InteriorUnit } from './InteriorLayer';
 import { clipRange, computeFloorLevels } from './floors';
 import {
   FILTERED_OUTLINE,
   GHOST_RENDER_ORDER,
   createViewerMaterials,
+  isAlphaMaterial,
+  isUnlitSource,
   setClipRange,
   toFlatMaterial,
+  toLitMaterial,
   type ViewerMaterials,
 } from './materials';
 import { floorKeyOfUnit, parseUnitKey } from './naming';
@@ -206,6 +213,12 @@ export interface ViewerProps {
   onStats?: (stats: ViewerStats) => void;
   /** Gira a câmera sozinho (útil para medir fps no aparelho). */
   autoRotate?: boolean;
+  /**
+   * Sombra do sol (só em modelos com luz: extras.vidomo_luz = "sol" no GLB de detalhes).
+   * 'auto' (padrão): desliga sozinha abaixo de ~40 fps; 'on'/'off' fixam. Para testes sem
+   * mexer no app: globalThis.__VIDOMO_SHADOWS__ = 'on' | 'off' antes de montar.
+   */
+  shadows?: ShadowMode;
   className?: string;
   style?: CSSProperties;
   // TODO(norte): seta de norte no viewer (o modelo usa −Z = norte, +Y do Blender).
@@ -255,6 +268,7 @@ export function Viewer({
   onInteriorsReady,
   onStats,
   autoRotate = false,
+  shadows = defaultShadowMode(),
   insets,
   className,
   style,
@@ -312,6 +326,7 @@ export function Viewer({
               onDetailError={onDetailError}
               onInteriorsReady={onInteriorsReady}
               autoRotate={autoRotate}
+              shadows={shadows}
               insets={insetsKey}
             />
           </Suspense>
@@ -325,7 +340,13 @@ export function Viewer({
 
 /** Pré-carrega o GLB leve (ex.: enquanto a página busca os status). */
 export function preloadModel(url: string) {
-  useGLTF.preload(url, false, true);
+  useGLTF.preload(url, DRACO.path, true);
+}
+
+/** Modo da sombra: o global de teste (__VIDOMO_SHADOWS__) ou 'auto'. */
+function defaultShadowMode(): ShadowMode {
+  const g = (globalThis as { __VIDOMO_SHADOWS__?: unknown }).__VIDOMO_SHADOWS__;
+  return g === 'on' || g === 'off' || g === 'auto' ? g : 'auto';
 }
 
 interface BuildingProps {
@@ -348,6 +369,7 @@ interface BuildingProps {
   onDetailError?: (error: Error) => void;
   onInteriorsReady?: (floorKey: string) => void;
   autoRotate: boolean;
+  shadows: ShadowMode;
   /** "top,right,bottom,left" em px. */
   insets: string;
 }
@@ -430,10 +452,11 @@ function Building({
   onDetailError,
   onInteriorsReady,
   autoRotate,
+  shadows,
   insets,
 }: BuildingProps) {
-  // useDraco = false (não usamos Draco; evita baixar o decoder), useMeshopt = true.
-  const gltf = useGLTF(manifest.modelUrl, false, true);
+  // Draco e Meshopt; o decodificador do Draco só baixa se o arquivo usar Draco.
+  const gltf = useGLTF(manifest.modelUrl, DRACO.path, true);
   const prefixesKey = JSON.stringify(manifest.objectKeyPrefixes ?? {});
   const model = useMemo(
     () => extractBuilding(gltf.scene, manifest.objectKeyPrefixes),
@@ -518,6 +541,21 @@ function Building({
   // Camada 2 (detalhes) só começa depois que o modelo leve está na tela: não disputa
   // banda nem CPU com o que torna o prédio interativo.
   const [detailStarted, setDetailStarted] = useState(false);
+  // Luz (Lighting.tsx): ligada desde o início quando o GLB leve pede (extras.vidomo_luz =
+  // "sol" na cena: chega primeiro, nada é remontado depois); o de detalhes confirma e amplia
+  // a caixa do que projeta sombra (antes dele, a do prédio).
+  const leveLit = (gltf.scene.userData as { vidomo_luz?: unknown }).vidomo_luz === 'sol';
+  const [sunCasters, setSunCasters] = useState<Box3 | null>(null);
+  const lit = leveLit || sunCasters !== null;
+  const shadowBox = useMemo(
+    () =>
+      sunCasters
+        ? sunCasters.clone().union(model.focusBounds)
+        : leveLit
+          ? model.focusBounds.clone()
+          : null,
+    [sunCasters, leveLit, model],
+  );
   useEffect(() => {
     // Depois do commit; o próximo frame já desenha o prédio.
     const id = requestAnimationFrame(() => {
@@ -761,11 +799,16 @@ function Building({
       out.push({
         key: u.key,
         rect: target.rect,
-        geometry: placeInteriorCached(src, `${u.key}|${fit.matrix.join(',')}`, fit.matrix),
+        geometry: placeInteriorCached(
+          src,
+          `${u.key}|${fit.matrix.join(',')}|${lit ? 'luz' : ''}`,
+          fit.matrix,
+          lit,
+        ),
       });
     }
     return out;
-  }, [floorInteriorUnits, interiorRefs, interiorSources, subjectOf]);
+  }, [floorInteriorUnits, interiorRefs, interiorSources, subjectOf, lit]);
   const shownSet = useMemo(() => new Set(shownInteriors.map((u) => u.key)), [shownInteriors]);
   const floorUnitCount = useMemo(
     () => (active ? unitItems.filter((it) => floorKeyOfUnit(it.key) === active.key).length : 0),
@@ -942,10 +985,11 @@ function Building({
   // Fachada na cor do próprio GLB (paredes brancas), chapada, recortada como os detalhes.
   const facadeSource = facadeBatch?.items[0]?.source ?? null;
   const facadeMaterial = useMemo(() => {
-    const m = facadeSource ? toFlatMaterial(facadeSource) : materials.structure.clone();
+    const src = facadeSource ?? materials.structure;
+    const m = lit ? toLitMaterial(src) : toFlatMaterial(src);
     m.clippingPlanes = [materials.planes.detailTop, materials.planes.bottom];
     return m;
-  }, [facadeSource, materials]);
+  }, [facadeSource, materials, lit]);
   useEffect(() => () => facadeMaterial.dispose(), [facadeMaterial]);
   const onTapStructure = useCallback(
     (key: string) => {
@@ -980,21 +1024,33 @@ function Building({
               cut={cut}
               showLower={isFloorMode}
               onReady={onDetailReady}
+              modelLit={leveLit}
+              onLighting={setSunCasters}
             />
           </Suspense>
         </ErrorBoundary>
       )}
+      {shadowBox && <SunLight casters={shadowBox} shadows={shadows} />}
       {ghosts && <GhostLayer geometries={ghosts} cut={cut} materials={materials} />}
       {structure.map(({ part, zone }, i) =>
         zone === 'site' ? (
-          <SitePart key={`s${i}`} part={part} material={materials.site} blocking threshold={15} />
+          <SitePart
+            key={`s${i}`}
+            part={part}
+            material={lit ? materials.lit.site : materials.site}
+            blocking
+            threshold={15}
+            shadows={lit}
+          />
         ) : null,
       )}
       {structureBatch && (
         <Batch
           signature={`${modelId}|${structureBatch.signature}`}
           items={structureBatch.items}
-          material={materials.structure}
+          material={lit ? materials.lit.structure : materials.structure}
+          castShadow={lit}
+          receiveShadow={lit}
           edgeColor={BRAND.musgo}
           edgeClip={clipPlanes}
           raycast="clipped"
@@ -1008,6 +1064,8 @@ function Building({
           signature={`${modelId}|${facadeBatch.signature}`}
           items={facadeBatch.items}
           material={facadeMaterial}
+          castShadow={lit}
+          receiveShadow={lit}
           edgeColor={BRAND.musgo}
           edgeClip={facadeClip}
           lowerPass={isFloorMode ? materials.lowerClipped : null}
@@ -1101,7 +1159,7 @@ function Building({
           </ErrorBoundary>
         ) : null;
       })}
-      <InteriorLayer ref={interiorGroup} units={interiorUnits} materials={materials} />
+      <InteriorLayer ref={interiorGroup} units={interiorUnits} materials={materials} lit={lit} />
       {selectedPart && (
         <SelectedUnit
           part={selectedPart}
@@ -1204,17 +1262,18 @@ function fitSubjectOf(unit: Float32Array, slab: Float32Array): FitSubject {
   return s;
 }
 
-/** Interior encaixado numa unidade (cache por tipo carregado, unidade e encaixe). */
+/** Interior encaixado numa unidade (cache por tipo carregado, unidade, encaixe e luz). */
 const placedCache = new WeakMap<InteriorSource, Map<string, InteriorUnitGeometry>>();
 function placeInteriorCached(
   src: InteriorSource,
   key: string,
   matrix: readonly number[],
+  lighting: boolean,
 ): InteriorUnitGeometry {
   let byKey = placedCache.get(src);
   if (!byKey) placedCache.set(src, (byKey = new Map()));
   let g = byKey.get(key);
-  if (!g) byKey.set(key, (g = placeInterior(src, matrix)));
+  if (!g) byKey.set(key, (g = placeInterior(src, matrix, { lighting })));
   return g;
 }
 
@@ -1273,9 +1332,12 @@ function InteriorLoader({
   url: string;
   onLoad: (type: string, src: InteriorSource) => void;
 }) {
-  const gltf = useGLTF(url, false, true);
+  const gltf = useGLTF(url, DRACO.path, true);
   const src = useMemo(() => extractInterior(gltf.scene), [gltf.scene]);
-  useEffect(() => onLoad(type, src), [type, src, onLoad]);
+  useEffect(() => {
+    rememberInterior(url, src);
+    onLoad(type, src);
+  }, [type, url, src, onLoad]);
   return null;
 }
 
@@ -1423,6 +1485,8 @@ function DetailLayer({
   cut,
   showLower,
   onReady,
+  modelLit,
+  onLighting,
 }: {
   url: string;
   manifest: ViewerManifest;
@@ -1431,8 +1495,18 @@ function DetailLayer({
   cut: ReadonlySet<string> | null;
   showLower: boolean;
   onReady?: () => void;
+  /** O GLB leve já pediu luz (extras.vidomo_luz = "sol"). */
+  modelLit?: boolean;
+  /** Modelo com luz (extras.vidomo_luz = "sol"): caixa dos objetos que projetam sombra. */
+  onLighting?: (casters: Box3 | null) => void;
 }) {
-  const gltf = useGLTF(url, false, true);
+  const gltf = useGLTF(url, DRACO.path, true);
+  // Luz por configuração no arquivo (cena do GLB leve ou de detalhes), nunca por cliente.
+  const lit = !!modelLit || (gltf.scene.userData as { vidomo_luz?: unknown }).vidomo_luz === 'sol';
+  // O "Ver apartamento" (outro canvas) acende junto.
+  useEffect(() => {
+    if (lit) markLitModel(url);
+  }, [lit, url]);
   const prefixesKey = JSON.stringify(manifest.objectKeyPrefixes ?? {});
   const model = useMemo(
     () => extractBuilding(gltf.scene, manifest.objectKeyPrefixes),
@@ -1460,10 +1534,14 @@ function DetailLayer({
     () => zonedPieces([...model.structure, ...model.floors], towerContext),
     [model, towerContext],
   );
+  // Recortes e transparências (impostores, rede) ficam fora da silhueta: ela ignora a
+  // textura e pintaria o quadrado inteiro.
   const ghosts = useMemo(
     () =>
       towerContext.single === undefined
-        ? buildGhostGeometries(parts.filter((p) => p.zone === 'tower'))
+        ? buildGhostGeometries(
+            parts.filter((p) => p.zone === 'tower' && !isAlphaMaterial(p.part.sourceMaterial)),
+          )
         : null,
     [parts, towerContext],
   );
@@ -1476,22 +1554,38 @@ function DetailLayer({
     [ghosts],
   );
 
-  // Um material chapado por material do GLB e por zona: a torre usa os planos de corte da
-  // estrutura; o entorno, nunca.
+  // Caixa do que projeta sombra (peças com altura; o chão não): a câmera da sombra cobre
+  // só isso e onde a sombra cai.
+  const onLightingRef = useRef(onLighting);
+  useLayoutEffect(() => {
+    onLightingRef.current = onLighting;
+  });
+  useEffect(() => {
+    if (!lit) {
+      onLightingRef.current?.(null);
+      return;
+    }
+    const casters = new Box3();
+    for (const { part } of parts) if (castsShadow(part)) casters.union(worldBox(part));
+    onLightingRef.current?.(casters.isEmpty() ? null : casters);
+  }, [lit, parts]);
+
+  // Um material por material do GLB e por zona: a torre usa os planos de corte da estrutura;
+  // o entorno, nunca. Com luz: Lambert (menos os sem luz por natureza, como os IMP_*).
   const flat = useMemo(() => {
     const byKey = new Map<string, Material>();
     for (const { part, zone } of parts) {
       const src = part.sourceMaterial;
       const key = src ? `${src.uuid}|${zone}` : '';
       if (src && !byKey.has(key)) {
-        const m = toFlatMaterial(src);
+        const m = lit && !isUnlitSource(src) ? toLitMaterial(src) : toFlatMaterial(src);
         if (zone === 'tower')
           m.clippingPlanes = [materials.planes.detailTop, materials.planes.bottom];
         byKey.set(key, m);
       }
     }
     return byKey;
-  }, [parts, materials]);
+  }, [parts, materials, lit]);
   useEffect(
     () => () => {
       for (const m of flat.values()) m.dispose();
@@ -1508,12 +1602,15 @@ function DetailLayer({
   const items = useMemo(
     () =>
       parts.map((p, i) => {
-        const arrays = partArrays(p.part.geometry, p.part.matrix, 30);
+        // Sem contorno em recorte/transparência (desenharia o quadrado do impostor).
+        const alpha = isAlphaMaterial(p.part.sourceMaterial);
+        const arrays = partArrays(p.part.geometry, p.part.matrix, alpha ? null : 30);
         const merged = mergeableMaterial(p.part.sourceMaterial);
         return {
           key: `~d${i}`,
           piece: p,
           merged,
+          caster: castsShadow(p.part),
           arrays: merged ? withMaterialColor(arrays, p.part.sourceMaterial) : arrays,
         };
       }),
@@ -1523,14 +1620,19 @@ function DetailLayer({
     () =>
       groupBatches(items, (it) => {
         if (it.piece.zone === 'tower' && isGhost(cut, it.piece.tower)) return null;
-        if (it.merged) return `${it.piece.zone}|merged`;
-        return `${it.piece.zone}|${it.piece.part.sourceMaterial?.uuid ?? ''}`;
+        // Com luz, o chão (peças baixas) fica em lote à parte e não projeta sombra: sem
+        // "acne" no terreno e menos triângulos no mapa de sombra.
+        const shadow = lit ? (it.caster ? '|sombra' : '|chao') : '';
+        if (it.merged) return `${it.piece.zone}|merged${shadow}`;
+        return `${it.piece.zone}|${it.piece.part.sourceMaterial?.uuid ?? ''}${shadow}`;
       }),
-    [items, cut],
+    [items, cut, lit],
   );
   const mergedMaterials = useMemo(() => {
     const make = (clip: boolean) => {
-      const m = new MeshBasicMaterial({ vertexColors: true, side: DoubleSide });
+      const m = lit
+        ? new MeshLambertMaterial({ vertexColors: true, side: DoubleSide })
+        : new MeshBasicMaterial({ vertexColors: true, side: DoubleSide });
       m.polygonOffset = true;
       m.polygonOffsetFactor = 1;
       m.polygonOffsetUnits = 1;
@@ -1538,7 +1640,7 @@ function DetailLayer({
       return m;
     };
     return { tower: make(true), site: make(false) };
-  }, [materials]);
+  }, [materials, lit]);
   useEffect(
     () => () => {
       mergedMaterials.tower.dispose();
@@ -1557,25 +1659,46 @@ function DetailLayer({
       {[...batches].map(([group, b]) => {
         const tower = group.startsWith('tower|');
         const first = b.items[0]!.piece;
+        const material = /\|merged(\||$)/.test(group)
+          ? mergedMaterials[tower ? 'tower' : 'site']
+          : materialFor(first.part, first.zone);
         return (
           <Batch
             key={group}
             signature={`${gltf.scene.uuid}|${b.signature}`}
             items={b.items}
-            material={
-              group.endsWith('|merged')
-                ? mergedMaterials[tower ? 'tower' : 'site']
-                : materialFor(first.part, first.zone)
-            }
+            material={material}
+            // Com luz: o que tem altura projeta sombra (impostores com o recorte), menos
+            // transparências; recebe quem tem luz.
+            castShadow={lit && group.endsWith('|sombra')}
+            receiveShadow={lit && needsNormals(material)}
             edgeColor={BRAND.musgo}
             edgeClip={tower ? clipPlanes : null}
             raycast="none"
-            lowerPass={tower && showLower ? materials.lowerClipped : null}
+            lowerPass={
+              tower && showLower && !isAlphaMaterial(first.part.sourceMaterial)
+                ? materials.lowerClipped
+                : null
+            }
           />
         );
       })}
     </>
   );
+}
+
+/** Altura mínima (m) para projetar sombra: chão, pisos e asfalto não projetam. */
+const MIN_CASTER_HEIGHT = 0.3;
+const tmpBox = new Box3();
+function worldBox(part: ScenePart): Box3 {
+  if (!part.geometry.boundingBox) part.geometry.computeBoundingBox();
+  return tmpBox.copy(part.geometry.boundingBox!).applyMatrix4(part.matrix);
+}
+/** Peça que projeta sombra (com luz): tem altura e não é transparente. */
+function castsShadow(part: ScenePart): boolean {
+  if (part.sourceMaterial?.transparent) return false;
+  const b = worldBox(part);
+  return b.max.y - b.min.y > MIN_CASTER_HEIGHT;
 }
 
 /** Material do GLB que pode entrar no lote de cor por vértice: opaco e sem textura. */
@@ -1604,18 +1727,26 @@ const SitePart = memo(function SitePart({
   material,
   blocking,
   threshold,
+  shadows = false,
 }: {
   part: ScenePart;
   material: Material;
   blocking: boolean;
   threshold: number;
+  /** Com luz: projeta e recebe sombra. */
+  shadows?: boolean;
 }) {
+  if (needsNormals(material) && !part.geometry.getAttribute('normal')) {
+    part.geometry.computeVertexNormals();
+  }
   return (
     <mesh
       geometry={part.geometry}
       matrix={part.matrix}
       matrixAutoUpdate={false}
       material={material}
+      castShadow={shadows && castsShadow(part)}
+      receiveShadow={shadows}
       raycast={blocking ? undefined : noRaycast}
       onClick={blocking ? stop : undefined}
     >
@@ -1726,7 +1857,14 @@ interface BatchProps {
   pointer?: boolean;
   /** Segunda passada esmaecida (abaixo do andar ativo), com a mesma malha. */
   lowerPass?: Material | null;
+  /** Projeta sombra (só com luz: Lighting.tsx). */
+  castShadow?: boolean;
+  /** Recebe sombra (material com luz). */
+  receiveShadow?: boolean;
 }
+
+/** Material com luz precisa de normais (os lotes não têm: calculadas por face). */
+const needsNormals = (m: Material) => (m as MeshLambertMaterial).isMeshLambertMaterial === true;
 
 /**
  * Lote: uma malha e um contorno para várias peças com a mesma aparência. O toque descobre a
@@ -1744,6 +1882,8 @@ const Batch = memo(
     onTap,
     pointer = false,
     lowerPass = null,
+    castShadow = false,
+    receiveShadow = false,
   }: BatchProps) {
     const clippedRaycast = useMemo(
       () => (rangeRef ? makeClippedRaycast(rangeRef) : undefined),
@@ -1753,12 +1893,19 @@ const Batch = memo(
     // eslint-disable-next-line react-hooks/exhaustive-deps
     const merged = useMemo(() => mergeBatch(items), [signature]);
     useEffect(() => () => merged.geometry.dispose(), [merged]);
+    // Normais por face só quando o material tem luz (sem luz, não gasta CPU com elas).
+    const lit = needsNormals(material);
+    useMemo(() => {
+      if (lit && !merged.geometry.getAttribute('normal')) merged.geometry.computeVertexNormals();
+    }, [lit, merged]);
     const blocking = raycast !== 'none';
     return (
       <>
         <mesh
           geometry={merged.geometry}
           material={material}
+          castShadow={castShadow}
+          receiveShadow={receiveShadow}
           raycast={
             raycast === 'none' ? noRaycast : raycast === 'clipped' ? clippedRaycast : undefined
           }
@@ -1805,7 +1952,9 @@ const Batch = memo(
     a.rangeRef === b.rangeRef &&
     a.onTap === b.onTap &&
     a.pointer === b.pointer &&
-    a.lowerPass === b.lowerPass,
+    a.lowerPass === b.lowerPass &&
+    a.castShadow === b.castShadow &&
+    a.receiveShadow === b.receiveShadow,
 );
 
 /** Unidade selecionada: fora dos lotes (Latão, contorno grosso, desenhada por cima). */

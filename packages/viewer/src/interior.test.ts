@@ -1,8 +1,19 @@
-import { BufferAttribute, BufferGeometry, Color, Matrix4, Vector3 } from 'three';
+import {
+  BufferAttribute,
+  BufferGeometry,
+  Color,
+  Group,
+  Matrix4,
+  Mesh,
+  MeshStandardMaterial,
+  Texture,
+  Vector3,
+} from 'three';
 import { describe, expect, it } from 'vitest';
 import { partArrays } from './batch';
 import { fitInterior, rectFromPositions, type FitSubject } from './fit';
 import {
+  extractInterior,
   INTERIOR_CUT_HEIGHT,
   interiorRole,
   placeInterior,
@@ -64,6 +75,133 @@ describe('placeInterior', () => {
     const g = placeInterior(src, m);
     expect(normalOf(g.floor.position).dot(up)).toBeCloseTo(1, 5);
     expect(normalOf(g.solid.position).dot(up)).toBeCloseTo(1, 5);
+  });
+});
+
+describe('placeInterior com materiais do GLB (textura, recorte, transparência)', () => {
+  const g = new BufferGeometry();
+  g.setAttribute(
+    'position',
+    new BufferAttribute(new Float32Array([-9, 0, -2, -2, 0, -8, -9, 0, -8]), 3),
+  );
+  g.setAttribute('uv', new BufferAttribute(new Float32Array([0, 0, 1, 0, 0, 1]), 2));
+  const tex = new MeshStandardMaterial({ map: new Texture() });
+  const blend = new MeshStandardMaterial({ transparent: true, depthWrite: false });
+  const arrays = partArrays(g, new Matrix4(), null);
+  const white = new Color(1, 1, 1);
+  const src: InteriorSource = {
+    parts: [
+      { role: 'floor', arrays, color: white, material: tex },
+      { role: 'solid', arrays, color: white, material: tex, shade: false },
+      { role: 'solid', arrays, color: white, material: tex },
+      { role: 'solid', arrays, color: white, material: blend },
+      { role: 'solid', arrays, color: new Color(0.5, 0.5, 0.5) },
+    ],
+  };
+  const id = new Matrix4().toArray();
+
+  it('um lote por material, com o UV do arquivo e só o sombreado nas cores', () => {
+    const p = placeInterior(src, id);
+    expect(p.textured.map((t) => t.material)).toEqual([tex, blend]);
+    const t = p.textured[0]!.arrays;
+    // Duas peças com o mesmo material: 2 triângulos; UV do arquivo, não em metros.
+    expect(t.position.length).toBe(2 * 9);
+    expect([...t.uv!.slice(0, 6)]).toEqual([0, 0, 1, 0, 0, 1]);
+    // Cor = sombreado (topo = 1); a cor e a textura ficam no material.
+    expect([...t.color!.slice(0, 3)]).toEqual([1, 1, 1]);
+    // O sem material continua no lote de cor por vértice; o piso continua tingível.
+    expect(p.solid.position.length).toBe(9);
+    expect(p.floor.position.length).toBe(9);
+  });
+
+  it('Ver apartamento: o piso com textura vai para o lote do material', () => {
+    const p = placeInterior(src, id, { texturedFloors: true });
+    expect(p.floor.position.length).toBe(0);
+    expect(p.textured[0]!.arrays.position.length).toBe(3 * 9);
+  });
+
+  it('espelho: o UV acompanha o vértice trocado', () => {
+    const p = placeInterior(src, new Matrix4().makeScale(1, 1, -1).toArray());
+    const t = p.textured[0]!.arrays;
+    expect([...t.uv!.slice(0, 6)]).toEqual([0, 0, 0, 1, 1, 0]);
+  });
+});
+
+describe('placeInterior com luz (acervo)', () => {
+  const g = new BufferGeometry();
+  g.setAttribute(
+    'position',
+    new BufferAttribute(new Float32Array([-9, 0, -2, -2, 0, -8, -9, 0, -8]), 3),
+  );
+  g.setAttribute('uv', new BufferAttribute(new Float32Array([0, 0, 1, 0, 0, 1]), 2));
+  const tex = new MeshStandardMaterial({ map: new Texture() });
+  const arrays = partArrays(g, new Matrix4(), 30);
+  const c = new Color(0.5, 0.25, 1);
+  const src: InteriorSource = {
+    parts: [
+      { role: 'solid', arrays, color: c, lit: true },
+      { role: 'solid', arrays, color: c },
+      { role: 'solid', arrays, color: c, material: tex, lit: true },
+      { role: 'solid', arrays, color: c, material: tex, shade: false },
+      { role: 'floor', arrays, color: c },
+    ],
+  };
+  const id = new Matrix4().toArray();
+
+  it('sem luz no modelo: tudo como antes (sombreado gravado)', () => {
+    const p = placeInterior(src, id);
+    expect(p.litSolid.position.length).toBe(0);
+    expect(p.solid.position.length).toBe(2 * 9);
+    expect(p.textured).toHaveLength(1);
+    expect(p.textured[0]!.lit).toBe(false);
+  });
+
+  it('com luz: candidatas saem do sombreado gravado; o resto fica igual', () => {
+    const p = placeInterior(src, id, { lighting: true });
+    // Parede com luz: cor do material, sem sombreado (a luz sombreia).
+    expect(p.litSolid.position.length).toBe(9);
+    expect([...p.litSolid.color!.slice(0, 3)]).toEqual([c.r, c.g, c.b]);
+    expect(p.solid.position.length).toBe(9);
+    // Mesmo material, com e sem luz: lotes separados; o com luz sem cor por vértice.
+    expect(p.textured.map((t) => t.lit)).toEqual([true, false]);
+    expect(p.textured[0]!.arrays.color).toBeNull();
+    // Piso tingido: sem luz.
+    expect(p.floor.position.length).toBe(9);
+    // Contornos das peças (menos o piso, como antes) continuam no lote de linhas.
+    expect(p.solid.edges.length).toBe(4 * arrays.edges.length);
+  });
+});
+
+describe('extractInterior: quem pode receber luz', () => {
+  it('só KIT_*; paredes, corte, pisos, móveis assados, vidro e IMP_* não', () => {
+    const names = {
+      VIS__INTA_KIT_SOFA_ROSA: true,
+      VIS__INTA_PAREDE: false,
+      VIS__INTB_CORTE: false,
+      VIS__INTA_PISO: false,
+      VIS__INTA_MADEIRA_PISO: false,
+      VIS__INTA_MOLHADO: false,
+      VIS__INTA_MOVEIS_ASSADOS: false,
+      VIS__INTA_VIDRO: false,
+      VIS__INTA_VARANDA: false,
+    };
+    const root = new Group();
+    const geo = new BufferGeometry();
+    geo.setAttribute(
+      'position',
+      new BufferAttribute(new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]), 3),
+    );
+    for (const name of Object.keys(names)) {
+      const mesh = new Mesh(geo, new MeshStandardMaterial());
+      mesh.name = name;
+      root.add(mesh);
+    }
+    const imp = new Mesh(geo, new MeshStandardMaterial({ name: 'IMP_ARVORE_A' }));
+    imp.name = 'VIS__INTA_KIT_ARVORE';
+    root.add(imp);
+    root.updateMatrixWorld(true);
+    const parts = extractInterior(root).parts;
+    expect(parts.map((p) => !!p.lit)).toEqual([...Object.values(names), false]);
   });
 });
 

@@ -9,6 +9,7 @@ import {
   CanvasTexture,
   Color,
   MeshBasicMaterial,
+  MeshLambertMaterial,
   Plane,
   RepeatWrapping,
   SRGBColorSpace,
@@ -135,6 +136,11 @@ export interface ViewerMaterials {
   structure: MeshBasicMaterial;
   /** Estrutura do entorno (fora da projeção da torre): nunca recortada. */
   site: MeshBasicMaterial;
+  /**
+   * Versões com luz (sol e céu) de `structure` e `site`, para modelos com luz
+   * (lighting.ts). Mesma cor e mesmos planos de corte.
+   */
+  lit: { structure: MeshLambertMaterial; site: MeshLambertMaterial };
   /** Unidades e lajes abaixo do andar ativo. */
   lower: MeshBasicMaterial;
   /** Estrutura e detalhes abaixo do andar ativo (com recorte por altura). */
@@ -174,6 +180,8 @@ export function createViewerMaterials(anisotropy = 4): ViewerMaterials {
   const structure = fillMaterial({ kind: 'solid', color: BRAND.linho }, anisotropy);
   structure.clippingPlanes = [planes.top, planes.bottom];
   const site = fillMaterial({ kind: 'solid', color: BRAND.linho }, anisotropy);
+  const lit = { structure: toLitMaterial(structure), site: toLitMaterial(site) };
+  lit.structure.clippingPlanes = structure.clippingPlanes;
   const lower = lowerMaterial(anisotropy);
   const lowerClipped = lowerMaterial(anisotropy);
   lowerClipped.clippingPlanes = [planes.below];
@@ -207,6 +215,8 @@ export function createViewerMaterials(anisotropy = 4): ViewerMaterials {
     slab,
     structure,
     site,
+    lit.structure,
+    lit.site,
     lower,
     lowerClipped,
     filtered,
@@ -222,6 +232,7 @@ export function createViewerMaterials(anisotropy = 4): ViewerMaterials {
     slab,
     structure,
     site,
+    lit,
     lower,
     lowerClipped,
     filtered,
@@ -239,8 +250,18 @@ export function createViewerMaterials(anisotropy = 4): ViewerMaterials {
 }
 
 /**
+ * Material com recorte (alphaMode MASK → alphaTest) ou transparência (BLEND): não entra em
+ * lote de cor por vértice, não ganha contorno (desenharia o quadrado do impostor) e não vira
+ * silhueta nem passada esmaecida (que ignoram a textura e pintariam o quadrado inteiro).
+ */
+export function isAlphaMaterial(m: Material | null | undefined): boolean {
+  return !!m && (m.transparent || m.alphaTest > 0);
+}
+
+/**
  * Versão chapada (sem luz) de um material do GLB: mantém cor, textura, cores por vértice,
- * transparência e lados, como o resto do viewer (cor idêntica à exportada, sem sombreamento).
+ * recorte (alphaTest), transparência (com o depthWrite do original) e lados, como o resto do
+ * viewer (cor idêntica à exportada, sem sombreamento).
  */
 export function toFlatMaterial(src: Material): MeshBasicMaterial {
   const s = src as Material & {
@@ -254,6 +275,42 @@ export function toFlatMaterial(src: Material): MeshBasicMaterial {
     transparent: src.transparent,
     opacity: src.opacity,
     alphaTest: src.alphaTest,
+    depthWrite: src.depthWrite,
+    side: src.side,
+  });
+  mat.name = src.name;
+  mat.polygonOffset = true;
+  mat.polygonOffsetFactor = 1;
+  mat.polygonOffsetUnits = 1;
+  return mat;
+}
+
+/**
+ * Material sem luz por natureza: KHR_materials_unlit (o carregador já entrega
+ * MeshBasicMaterial) ou impostores (IMP_*: árvores e arbustos em plano, com a luz pintada na
+ * textura). Nunca recebe luz nem sombra; projeta sombra (com o recorte).
+ */
+export function isUnlitSource(src: Material | null | undefined): boolean {
+  return (
+    !!src && ((src as MeshBasicMaterial).isMeshBasicMaterial === true || /^IMP_/.test(src.name))
+  );
+}
+
+/**
+ * Versão com luz (Lambert: sol, céu e sombra) de um material do GLB ou do viewer: mesma cor,
+ * textura, cores por vértice, recorte, transparência, lados e afastamento do contorno. Só para
+ * estrutura, detalhes e terreno (unidades, vidros, seleção e pisos tingidos continuam sem luz).
+ */
+export function toLitMaterial(src: Material): MeshLambertMaterial {
+  const s = src as Material & { color?: Color; map?: Texture | null };
+  const mat = new MeshLambertMaterial({
+    color: s.color ? s.color.clone() : new Color('#FFFFFF'),
+    map: s.map ?? null,
+    vertexColors: src.vertexColors,
+    transparent: src.transparent,
+    opacity: src.opacity,
+    alphaTest: src.alphaTest,
+    depthWrite: src.depthWrite,
     side: src.side,
   });
   mat.name = src.name;

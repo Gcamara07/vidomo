@@ -239,6 +239,56 @@ ficha de uma unidade com interior abre (nunca com economia de dados nem em 2g) e
 "Ver apartamento". `?u=802&ver=1` abre direto no apartamento; o "Copiar link" da ficha
 continua `?u=802`.
 
+### Jardim das Águas: GLBs finais comprimidos (03/12/2026)
+
+Os 10 GLBs do Jardim das Águas em `modelos/` já são os **finais comprimidos**: vão direto
+para o `model:upload`, sem passar pelo `model:compress` (o compress decodificaria o Draco e
+regravaria em Meshopt).
+
+| Arquivo em `modelos/`                                      | Compressão | Origem (`modelos/teste/web/`)                                   |
+| ---------------------------------------------------------- | ---------- | --------------------------------------------------------------- |
+| `jardim-das-aguas-leve.glb`                                | Meshopt    | `sem-draco/q3-leve.glb` + `model:compress`                      |
+| `jardim-das-aguas-detalhes.glb`                            | Draco      | `q3-detalhes.glb`                                               |
+| `jda-interior-tipo-a.glb` / `-a-simples.glb`               | Draco      | `q3-interior-a.glb` / `q3-interior-a-simples.glb`               |
+| `jda-interior-tipo-a-terreo.glb` / `-a-terreo-simples.glb` | Draco      | `q3-interior-a-terreo.glb` / `q3-interior-a-terreo-simples.glb` |
+| `jda-interior-tipo-b.glb` / `-b-simples.glb`               | Draco      | `q3-interior-b.glb` / `q3-interior-b-simples.glb`               |
+| `jda-interior-tipo-b-terreo.glb` / `-b-terreo-simples.glb` | Draco      | `q3-interior-b-terreo.glb` / `q3-interior-b-terreo-simples.glb` |
+
+- **Fonte:** `modelos/teste-qualidade.blend`, **fora do git** (tem assets de terceiros, de
+  `modelos/biblioteca/`, também fora). Os exports intermediários (`modelos/teste/`) e as
+  referências (`modelos/referencias-estilo/`) também ficam fora.
+- **Por que híbrido:** o leve em Meshopt deixa o prédio interativo mais cedo; detalhes e
+  interiores em Draco são menores e abrem o "Ver apartamento" bem antes em CPU 4× (medição
+  local de 02/12/2026: 4,08 s contra 6,62 s com tudo em Meshopt). O viewer baixa o
+  decodificador do Draco de `apps/web/public/draco/` (cópia de
+  `three/examples/jsm/libs/draco/gltf/`, ~76 KB gzip) só quando um arquivo usa Draco.
+- **Luz:** o leve e o de detalhes têm `vidomo_luz = "sol"` em `scenes[0].extras` (propriedade
+  personalizada da cena no Blender); ver a regra no CLAUDE.md.
+- Os scripts leem Draco pelo `draco3dgltf` (versão fixa em `scripts/package.json`).
+
+**Regerar:**
+
+1. No Blender, a partir de `modelos/teste-qualidade.blend`, exporte cada GLB duas vezes: com
+   Draco em `modelos/teste/web/q3-<nome>.glb` e sem compressão em
+   `modelos/teste/web/sem-draco/q3-<nome>.glb` (nomes na tabela acima).
+2. Leve em Meshopt, a partir do sem compressão:
+   ```bash
+   pnpm model:compress modelos/teste/web/sem-draco/q3-leve.glb --out modelos/jardim-das-aguas-leve.glb
+   ```
+3. Detalhes e os 8 interiores: copie os arquivos com Draco para os nomes da tabela.
+4. Valide:
+   ```bash
+   pnpm model:gltf-validate modelos/jardim-das-aguas-*.glb modelos/jda-interior-*.glb   # 0 erros
+   pnpm model:validate modelos/jardim-das-aguas-leve.glb --slug jardim-das-aguas           # encaixe: 96 com maquete, nenhum "não cabe"
+   pnpm model:validate modelos/jardim-das-aguas-detalhes.glb --slug jardim-das-aguas --layer detail --base modelos/jardim-das-aguas-leve.glb
+   ```
+   Os 2 avisos de "unidade de referência cadastrada como Tipo A/B" dos tipos térreos são
+   esperados. Se o leve mudar, confira também que o seed não muda (`pnpm model:seed …`,
+   seção 7).
+5. Envie com `pnpm model:upload modelos/<arquivo>.glb --slug jardim-das-aguas …` (seção 7).
+   Antes de enviar arquivos com Draco a um ambiente, confira que o viewer publicado nele já
+   lê Draco.
+
 ## 4. Testes
 
 ```bash
@@ -550,12 +600,15 @@ nova fica sem 3D só nesse intervalo; os outros empreendimentos não mudam):
 
 ```bash
 pnpm exec supabase db query --remote -f supabase/demo-seed.sql
-pnpm model:upload scripts/out/jardim-das-aguas-leve.glb --slug jardim-das-aguas
-pnpm model:upload scripts/out/jardim-das-aguas-detalhes.glb --slug jardim-das-aguas --layer detail
-pnpm model:upload scripts/out/jda-interior-tipo-a-simples.glb --slug jardim-das-aguas --layer interior --type "Tipo A"
+pnpm model:upload modelos/jardim-das-aguas-leve.glb --slug jardim-das-aguas
+pnpm model:upload modelos/jardim-das-aguas-detalhes.glb --slug jardim-das-aguas --layer detail
+pnpm model:upload modelos/jda-interior-tipo-a-simples.glb --slug jardim-das-aguas --layer interior --type "Tipo A"
 # … e os outros 7 interiores (--layer interior | interior-detail, --type "Tipo A", "Tipo B",
 #   "Tipo A térreo com quintal", "Tipo B térreo com quintal")
 ```
+
+Desde 03/12/2026 os GLBs do Jardim das Águas em `modelos/` já são os finais comprimidos
+(Meshopt e Draco; seção 3): sobem direto de `modelos/`, sem `model:compress`.
 
 O seed do Jardim das Águas é gerado: `supabase/seeds/jardim-das-aguas.json` →
 `pnpm model:seed modelos/jardim-das-aguas-leve.glb --config supabase/seeds/jardim-das-aguas.json --out supabase/seeds/jardim-das-aguas.sql`;

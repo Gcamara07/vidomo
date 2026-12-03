@@ -56,6 +56,7 @@ Todos com contorno Musgo #23382F 1px.
 - Cores: Musgo #23382F (primária) · Sálvia #3E5A4D · Latão #B08D57 · Latão Profundo #8A6A38 · Latão Claro #C9A86E · Papel #F3EFE7 · Linho #E6DFD2 · Areia #D6CFC1 · Cinza quente #6B6A63 · Nanquim #1A2420 · Erro #B23A2E
 - Tipografia: Fraunces (títulos, itálico para ênfase) · Inter (texto e UI) · IBM Plex Mono (medidas, rótulos, códigos de unidade)
 - Visualizador: fundo papel com grade milimetrada, edifício em traço técnico, unidades em cor chapada (sem fotorrealismo no 3D em tempo real)
+- Luz no 3D: por padrão, tudo sem luz (cor chapada). Só modelos com `extras.vidomo_luz = "sol"` na cena do GLB (leve ou de detalhes) ganham sol (alto, do noroeste), céu fraco e sombra, e só em estrutura, detalhes, terreno e no acervo dos interiores (`VIS__INT*_KIT_*`, sem sombra projetada; no "Ver apartamento", com céu um pouco mais forte), em Lambert. Unidades, vidros, seleção, pisos tingidos, paredes e corte dos interiores, móveis assados e impostores (`IMP_*`, `KHR_materials_unlit`) ficam sem luz. A sombra é adaptativa: desliga abaixo de ~40 fps; a luz fica.
 - Quiosque: orientação paisagem
 
 ## Limites de desempenho

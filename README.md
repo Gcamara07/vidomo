@@ -255,28 +255,51 @@ regravaria em Meshopt).
 | `jda-interior-tipo-b-terreo.glb` / `-b-terreo-simples.glb` | Draco      | `q3-interior-b-terreo.glb` / `q3-interior-b-terreo-simples.glb` |
 
 - **Fonte:** `modelos/teste-qualidade.blend`, **fora do git** (tem assets de terceiros, de
-  `modelos/biblioteca/`, também fora). Os exports intermediários (`modelos/teste/`) e as
-  referências (`modelos/referencias-estilo/`) também ficam fora.
+  `modelos/biblioteca/`, também fora). Os exports intermediários (`modelos/teste/`), as
+  referências (`modelos/referencias-estilo/`) e os scripts bpy que prepararam os kits
+  (`modelos/teste/ferramentas/blender-nuvem/`) também ficam fora.
+- **Do Blender ao GLB web:** `scripts/modelos-web/webopt.mjs` (código nosso, no git) recebe o
+  export do Blender e faz o resto: tira as texturas de normal, ORM e emissiva e reduz as de
+  cor (JPEG; o atlas dos móveis assados com limite próprio); `IMP_*` (árvores e arbustos em
+  impostor) vira unlit + MASK 0,4 + WebP; `EXT_REDE_ALPHA` vira BLEND; PNG com alfa todo
+  opaco vira JPEG e OPAQUE; renomeia `FURN_*` para `VIS__INT{A|B}_MOVEIS_ASSADOS`; grava
+  `vidomo_luz` na cena (`LUZ=sol`); remove nós pelo nome (`DROP=regex`, o guarda-corpo dos
+  térreos); weld e, por fim, Draco (`NODRACO=1` pula). `undraco.mjs` tira o Draco de um GLB
+  para conferências.
 - **Por que híbrido:** o leve em Meshopt deixa o prédio interativo mais cedo; detalhes e
   interiores em Draco são menores e abrem o "Ver apartamento" bem antes em CPU 4× (medição
   local de 02/12/2026: 4,08 s contra 6,62 s com tudo em Meshopt). O viewer baixa o
   decodificador do Draco de `apps/web/public/draco/` (cópia de
   `three/examples/jsm/libs/draco/gltf/`, ~76 KB gzip) só quando um arquivo usa Draco.
-- **Luz:** o leve e o de detalhes têm `vidomo_luz = "sol"` em `scenes[0].extras` (propriedade
-  personalizada da cena no Blender); ver a regra no CLAUDE.md.
+- **Luz:** o leve e o de detalhes têm `vidomo_luz = "sol"` em `scenes[0].extras`, gravado pelo
+  `webopt.mjs` (`LUZ=sol`); ver a regra no CLAUDE.md.
 - Os scripts leem Draco pelo `draco3dgltf` (versão fixa em `scripts/package.json`).
 
 **Regerar:**
 
-1. No Blender, a partir de `modelos/teste-qualidade.blend`, exporte cada GLB duas vezes: com
-   Draco em `modelos/teste/web/q3-<nome>.glb` e sem compressão em
-   `modelos/teste/web/sem-draco/q3-<nome>.glb` (nomes na tabela acima).
-2. Leve em Meshopt, a partir do sem compressão:
+1. Exporte do Blender (`modelos/teste-qualidade.blend`) o leve, os detalhes e os interiores
+   (normal e simples de cada tipo; o térreo sai do mesmo interior).
+2. Instale as ferramentas uma vez (fora do workspace do pnpm, versões fixas:
+   `@gltf-transform` 4.5.1, `sharp` 0.33.5, `draco3dgltf` 1.5.9) e passe cada export pelo
+   `webopt.mjs` (`node webopt.mjs entrada.glb saida.glb [maxTex] [atlasMax]`; `JQ` = qualidade
+   do JPEG), com os parâmetros usados na q3:
+   ```bash
+   cd scripts/modelos-web && npm install
+   LUZ=sol node webopt.mjs leve.glb q3-leve.glb 512 512             # depois vai para Meshopt (passo 3)
+   LUZ=sol JQ=70 node webopt.mjs detalhes.glb q3-detalhes.glb 256 256
+   JQ=72 node webopt.mjs int-a.glb q3-interior-a.glb 256 1536       # idem tipo B
+   node webopt.mjs int-a-simp.glb q3-interior-a-simples.glb 128 1024  # idem tipo B
+   DROP='_GUARDACORPO$' JQ=72 node webopt.mjs int-a.glb q3-interior-a-terreo.glb 256 1536
+   DROP='_GUARDACORPO$' node webopt.mjs int-a-simp.glb q3-interior-a-terreo-simples.glb 128 1024
+   ```
+   As saídas vão para `modelos/teste/web/` (com Draco) e, para o leve, também uma versão sem
+   Draco em `modelos/teste/web/sem-draco/` (`NODRACO=1`).
+3. Leve em Meshopt, a partir da versão sem Draco:
    ```bash
    pnpm model:compress modelos/teste/web/sem-draco/q3-leve.glb --out modelos/jardim-das-aguas-leve.glb
    ```
-3. Detalhes e os 8 interiores: copie os arquivos com Draco para os nomes da tabela.
-4. Valide:
+4. Detalhes e os 8 interiores: copie os arquivos com Draco para os nomes da tabela.
+5. Valide:
    ```bash
    pnpm model:gltf-validate modelos/jardim-das-aguas-*.glb modelos/jda-interior-*.glb   # 0 erros
    pnpm model:validate modelos/jardim-das-aguas-leve.glb --slug jardim-das-aguas           # encaixe: 96 com maquete, nenhum "não cabe"
@@ -285,7 +308,7 @@ regravaria em Meshopt).
    Os 2 avisos de "unidade de referência cadastrada como Tipo A/B" dos tipos térreos são
    esperados. Se o leve mudar, confira também que o seed não muda (`pnpm model:seed …`,
    seção 7).
-5. Envie com `pnpm model:upload modelos/<arquivo>.glb --slug jardim-das-aguas …` (seção 7).
+6. Envie com `pnpm model:upload modelos/<arquivo>.glb --slug jardim-das-aguas …` (seção 7).
    Antes de enviar arquivos com Draco a um ambiente, confira que o viewer publicado nele já
    lê Draco.
 
@@ -694,6 +717,29 @@ de rede); no build local, 1,92 s. O "Ver apartamento" com CPU 4× disputa o proc
 camada de detalhes do prédio (1,14 MB, 113 mil triângulos), que ainda está carregando quando a
 ficha abre: esperando os detalhes terminarem antes do toque, cai de 3,09 s para 1,68 s no build
 local (Vista: 1,45 s). `pnpm test:remote`: 34 de 34 (4 novos do Jardim das Águas).
+
+**Jardim das Águas q3 (GLBs finais, luz do sol, Draco nos detalhes e interiores), 03/12/2026,
+4G rápido, mediana de 5, site publicado** (`--unit B03-204`), com o build local da mesma versão
+ao lado:
+
+| Medida                              | Publicado     | Publicado, CPU 4× | Local         | Local, CPU 4× |
+| ----------------------------------- | ------------- | ----------------- | ------------- | ------------- |
+| Interativo                          | 1,75 s        | 2,41 s            | 1,95 s        | 2,65 s        |
+| Detalhes na tela                    | 3,89 s        | 6,40 s            | 4,10 s        | 6,58 s        |
+| Maquetes, 1ª entrada num andar      | 1,64 s        | 2,30 s            | 1,40 s        | 2,36 s        |
+| Vista geral → bloco / bloco → andar | 0,53 / 0,54 s | 0,61 / 0,61 s     | 0,53 / 0,55 s | 0,63 / 0,63 s |
+| Andar → andar (câmera / maquetes)   | 0,68 / 0,17 s | 1,36 / 0,80 s     | 0,69 / 0,17 s | 1,38 / 0,82 s |
+| "Ver apartamento", 1ª imagem        | 1,16 s        | —                 | 1,26 s        | —             |
+| "Ver apartamento" detalhado         | 1,73 s        | 3,99 s            | 1,60 s        | 4,14 s        |
+| fps (prédio, andar, apartamento)    | 60            | 60                | 60            | 60            |
+
+GLBs: leve 340 KB, detalhes 917 KB, maquetes 878 KB, apartamento 957 KB. Sombra adaptativa:
+não desligou em nenhuma execução. Com CPU 4× não há prévia no "Ver apartamento": o detalhado,
+pré-carregado na ficha, chega junto. Contra a medição publicada de 27/11: interativo 2,30 →
+1,75 s; "Ver apartamento" com CPU 4× 3,21 → 3,99 s (agora com móveis, luz e interiores
+detalhados). Residencial Vista no mesmo momento: interativo 1,64 s (ref. 1,74 s), detalhes
+2,59 s, "Ver apartamento" 0,86 s; CPU 4×: 2,53 s (de 2,08 a 4,62 s, duas execuções com FCP de
+2,5 a 3,2 s, de rede), apartamento 1,49 s. Sem luz e sem baixar o decodificador do Draco.
 
 No build local (`next start`, porta 3100) o Bloco 2 mede 1,66 s contra 1,53 s da referência
 (`0b948ff`) medida no mesmo momento. A diferença vem do HTTP/1.1 local: a página passou a

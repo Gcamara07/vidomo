@@ -19,6 +19,7 @@ import {
 } from '@/lib/lead-form';
 import type { PublicContact, PublicRoom, PublicUnit } from '@/lib/public-development';
 import { apartmentHeading, areaText } from '@/lib/unit-format';
+import { useMediaQuery } from '@/lib/use-layout';
 import { floorText, unitPhrase } from '@/lib/unit-ref';
 import styles from './apartment.module.css';
 import ex from './explorer.module.css';
@@ -30,13 +31,6 @@ const LeadForm = dynamic(() => import('./LeadForm'), {
 });
 
 type Panel = 'rooms' | 'form' | 'sent';
-
-function prefersReducedMotion() {
-  return (
-    typeof window !== 'undefined' &&
-    window.matchMedia?.('(prefers-reduced-motion: reduce)').matches === true
-  );
-}
 
 const FOCUSABLE =
   'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
@@ -63,7 +57,12 @@ export function ApartmentOverlay({
   leadSource: LeadSource;
   onClose: () => void;
 }) {
-  const [spin, setSpin] = useState(() => !prefersReducedMotion());
+  // Giro: o primeiro desenho é igual no servidor e no navegador (girando). O "reduzir
+  // movimento" só vale depois de montar (useMediaQuery: false no servidor e na hidratação);
+  // o Apartment carrega depois disso, então não chega a girar. Tocar no botão manda.
+  const reducedMotion = useMediaQuery('(prefers-reduced-motion: reduce)');
+  const [userSpin, setUserSpin] = useState<boolean | null>(null);
+  const spin = userSpin ?? !reducedMotion;
   const [loaded, setLoaded] = useState(false);
   const [failed, setFailed] = useState(false);
   const [panel, setPanel] = useState<Panel>('rooms');
@@ -139,7 +138,7 @@ export function ApartmentOverlay({
             type="button"
             className={styles.spin}
             aria-pressed={!spin}
-            onClick={() => setSpin((s) => !s)}
+            onClick={() => setUserSpin(!spin)}
           >
             {spin ? 'Parar giro' : 'Girar'}
           </button>
@@ -162,7 +161,7 @@ export function ApartmentOverlay({
             unitKey={unit.object_key}
             rooms={rooms}
             autoRotate={spin}
-            onInteract={() => setSpin(false)}
+            onInteract={() => setUserSpin(false)}
             onReady={() => {
               performance.mark('vidomo:apartment-ready');
               setLoaded(true);

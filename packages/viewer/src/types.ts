@@ -23,6 +23,13 @@ export type Vec3 = [number, number, number];
  */
 export type ViewerMode = 'building' | 'tower' | 'floor';
 
+/**
+ * Vista pronta do modo edifício: 'geral' (o terreno todo, de cima e em diagonal) e 'lazer'
+ * (as áreas comuns planas: piscina, quadras, parquinho). Calculadas pelo modelo; câmeras de
+ * mesmo nome em `manifest.cameras` têm prioridade.
+ */
+export type ViewerVista = 'geral' | 'lazer';
+
 export interface CameraPreset {
   position: Vec3;
   target: Vec3;
@@ -40,7 +47,10 @@ export interface ViewerManifest {
    * segue só com o modelo leve.
    */
   detailModelUrl?: string;
-  /** `default` é a câmera inicial; sem ela, o viewer enquadra o prédio sozinho. */
+  /**
+   * `default` é a câmera inicial; sem ela, o viewer enquadra o prédio sozinho. `geral` e
+   * `lazer`, se existirem, substituem as vistas prontas calculadas (ViewerVista).
+   */
   cameras?: { default?: CameraPreset } & Record<string, CameraPreset | undefined>;
   objectKeyPrefixes?: Partial<ObjectKeyPrefixes>;
   /**

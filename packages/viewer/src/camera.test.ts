@@ -2,11 +2,16 @@ import { describe, expect, it } from 'vitest';
 import {
   azimuthOf,
   clampToBounds,
+  computeAreaView,
   computeFloorFraming,
   computeFraming,
   easeInOutCubic,
+  leisureBounds,
   lerpVec3,
+  SITE_MIN_POLAR,
+  siteBounds,
   transitionMs,
+  type Bounds,
 } from './camera';
 
 describe('computeFloorFraming', () => {
@@ -88,5 +93,74 @@ describe('computeFraming', () => {
   it('o alvo da órbita fica preso ao volume do prédio e acima do chão', () => {
     const f = computeFraming({ min: [-1, -5, -1], max: [1, 10, 1] }, 40, 1);
     expect(clampToBounds([50, -20, 0], f.targetBounds)).toEqual([1, 0, 0]);
+  });
+});
+
+describe('terreno e vistas prontas', () => {
+  // Jardim das Águas: modelo leve de x −48..56, z −40..41,9; prédios até 12,9 m.
+  const model: Bounds = { min: [-48, 0, -40], max: [56, 12.9, 41.9] };
+  const buildings: Bounds = { min: [-48, 0, -24], max: [9, 12.9, 28] };
+
+  it('terreno = modelo leve + 6 m de margem', () => {
+    expect(siteBounds(model)).toEqual({ min: [-54, 0, -46], max: [62, 12.9, 47.9] });
+  });
+
+  it('modo edifício com terreno: alvo no terreno todo, quase a pino, distância para o terreno', () => {
+    const site = siteBounds(model);
+    const f = computeFraming(buildings, 40, 16 / 9, undefined, undefined, site);
+    expect(f.targetBounds).toEqual({ min: [-54, 0, -46], max: [62, 12.9, 47.9] });
+    expect(f.minPolarAngle).toBe(SITE_MIN_POLAR);
+    expect(f.maxPolarAngle).toBeLessThan(Math.PI / 2);
+    const geral = computeAreaView(site, 40, 16 / 9, (55 * Math.PI) / 180);
+    const d = Math.hypot(...geral.position.map((v, i) => v - geral.target[i]!));
+    expect(f.maxDistance).toBeGreaterThanOrEqual(d);
+    // Sem terreno (modo bloco), como antes.
+    const g = computeFraming(buildings, 40, 16 / 9);
+    expect(g.targetBounds.max).toEqual(buildings.max);
+    expect(g.minPolarAngle).toBe(0.12);
+  });
+
+  it('vista pronta: todos os cantos da área dentro do campo de visão', () => {
+    const area = siteBounds(model);
+    for (const aspect of [16 / 9, 390 / 600]) {
+      const v = computeAreaView(area, 40, aspect, (55 * Math.PI) / 180);
+      const fwd = v.target.map((t, i) => t - v.position[i]!) as [number, number, number];
+      const n = Math.hypot(...fwd);
+      const f = fwd.map((x) => x / n) as [number, number, number];
+      const right = [-f[2], 0, f[0]].map((x) => x / Math.hypot(f[0], f[2])) as [
+        number,
+        number,
+        number,
+      ];
+      const up = [
+        right[1] * f[2] - right[2] * f[1],
+        right[2] * f[0] - right[0] * f[2],
+        right[0] * f[1] - right[1] * f[0],
+      ];
+      const tanV = Math.tan((20 * Math.PI) / 180);
+      for (const x of [area.min[0], area.max[0]])
+        for (const y of [area.min[1], area.max[1]])
+          for (const z of [area.min[2], area.max[2]]) {
+            const p = [x - v.position[0], y - v.position[1], z - v.position[2]];
+            const depth = p[0]! * f[0] + p[1]! * f[1] + p[2]! * f[2];
+            const sx = (p[0]! * right[0] + p[2]! * right[2]) / depth;
+            const sy = (p[0]! * up[0]! + p[1]! * up[1]! + p[2]! * up[2]!) / depth;
+            expect(Math.abs(sx)).toBeLessThanOrEqual(tanV * aspect + 1e-9);
+            expect(Math.abs(sy)).toBeLessThanOrEqual(tanV + 1e-9);
+          }
+    }
+  });
+
+  it('lazer: só áreas comuns planas, com meia-largura mínima; sem elas, null', () => {
+    const piscina: Bounds = { min: [28, 0, 8], max: [50, 0.1, 15] };
+    const quadra: Bounds = { min: [34, 0, -40], max: [46, 0.1, -18] };
+    const salao: Bounds = { min: [24, 0.1, 24], max: [36, 3.3, 32] };
+    const l = leisureBounds([piscina, quadra, salao])!;
+    expect(l.min[0]).toBeCloseTo(25);
+    expect(l.max[0]).toBeCloseTo(53);
+    expect(l.min[2]).toBe(-40);
+    expect(l.max[2]).toBe(15);
+    expect(leisureBounds([salao])).toBeNull();
+    expect(leisureBounds([])).toBeNull();
   });
 });

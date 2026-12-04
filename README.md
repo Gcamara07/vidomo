@@ -312,6 +312,41 @@ regravaria em Meshopt).
    Antes de enviar arquivos com Draco a um ambiente, confira que o viewer publicado nele já
    lê Draco.
 
+### Luz por empreendimento (`luz.mjs`)
+
+A luz (sol, céu e sombra) é configuração do GLB leve, nos extras da cena padrão
+(`scenes[scene].extras`); nada por cliente no código:
+
+| Campo                | Valor                                              | Sem o campo |
+| -------------------- | -------------------------------------------------- | ----------- |
+| `vidomo_luz`         | `"sol"` liga a luz (sem ele, tudo em cor chapada)  | sem luz     |
+| `vidomo_sol_azimute` | graus a partir do norte do modelo, sentido horário | 315         |
+| `vidomo_sol_altura`  | graus acima do horizonte (5 a 89)                  | 58          |
+| `vidomo_ceu`         | fração do céu na luz do teto ao sol (0,05 a 0,95)  | 0,36        |
+
+O sol completa o que falta ao céu: o teto ao sol fica sempre na cor da marca, e um céu
+mais forte clareia as faces na sombra. Escolha o sol atrás e um pouco ao lado da câmera
+padrão (que olha do sudeste, ~148°), para as fachadas vistas ficarem iluminadas. O Jardim
+das Águas não tem os três campos (valores padrão).
+
+`scripts/modelos-web/luz.mjs` grava os campos num GLB pronto, sem recomprimir: muda só o
+chunk JSON e copia o binário byte a byte (o script relê a saída e falha se o binário mudou).
+Só Node, sem dependências:
+
+```bash
+node scripts/modelos-web/luz.mjs entrada.glb saida.glb --sol-azimute 165 --sol-altura 40 --ceu 0.55
+pnpm model:gltf-validate saida.glb
+```
+
+Residencial Vista (04/12/2026): `scripts/out/residencial-vista-leve-v2.glb` (o publicado) →
+`residencial-vista-leve-v2-luz.glb` com sol 165° / 40° e céu 0,55 (+96 bytes, mesmo
+binário). Ele sobe no mesmo caminho do Storage (`residencial-vista/residencial-vista-leve-v2.glb`),
+só depois do deploy do viewer que lê os campos: o viewer antigo leria o `vidomo_luz` com o
+sol padrão e deixaria a fachada cinza.
+
+Para testar uma luz sem mexer no arquivo: `globalThis.__VIDOMO_LUZ__ = { vidomo_sol_azimute: 165,
+vidomo_sol_altura: 40, vidomo_ceu: 0.55 }` antes de abrir a página (ou `'sol'` para a padrão).
+
 ## 4. Testes
 
 ```bash

@@ -103,7 +103,13 @@ import {
   type InteriorUnitGeometry,
 } from './interior';
 import { DRACO } from './draco';
-import { markLitModel, SunLight, testForcedLight, type ShadowMode } from './Lighting';
+import {
+  markLitModel,
+  modelLightParams,
+  SunLight,
+  testForcedLight,
+  type ShadowMode,
+} from './Lighting';
 import { InteriorLayer, type InteriorUnit } from './InteriorLayer';
 import { clipRange, computeFloorLevels } from './floors';
 import {
@@ -590,6 +596,8 @@ function Building({
   // a caixa do que projeta sombra (antes dele, a do prédio).
   const leveLit =
     testForcedLight() || (gltf.scene.userData as { vidomo_luz?: unknown }).vidomo_luz === 'sol';
+  // Sol e céu do empreendimento: extras da cena do GLB leve (padrão: os de hoje).
+  const lightParams = useMemo(() => modelLightParams(gltf.scene.userData), [gltf]);
   const [sunCasters, setSunCasters] = useState<Box3 | null>(null);
   const lit = leveLit || sunCasters !== null;
   const shadowBox = useMemo(
@@ -1117,7 +1125,7 @@ function Building({
           </Suspense>
         </ErrorBoundary>
       )}
-      {shadowBox && <SunLight casters={shadowBox} shadows={shadows} />}
+      {shadowBox && <SunLight casters={shadowBox} params={lightParams} shadows={shadows} />}
       {ghosts && <GhostLayer geometries={ghosts} cut={cut} materials={materials} />}
       {structure.map(({ part, zone }, i) =>
         zone === 'site' ? (

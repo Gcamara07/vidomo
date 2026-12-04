@@ -1,6 +1,15 @@
 import { Box3, Matrix4, Vector3 } from 'three';
 import { describe, expect, it } from 'vitest';
-import { faceLight, fitShadowFrustum, SUN, sunDirection } from './Lighting';
+import {
+  DEFAULT_LIGHT,
+  faceLight,
+  fitShadowFrustum,
+  lightIntensities,
+  lightParams,
+  SKY,
+  SUN,
+  sunDirection,
+} from './Lighting';
 
 describe('sunDirection', () => {
   it('noroeste e alto: oeste (−X), norte (−Z), acima do horizonte', () => {
@@ -74,5 +83,38 @@ describe('calibragem do sol e do céu', () => {
     const shadowed = faceLight(new Vector3(0, 1, 0)) - (SUN.intensity / Math.PI) * sun.y;
     expect(srgb(shadowed)).toBeLessThan(0.66);
     expect(srgb(shadowed)).toBeGreaterThan(0.55);
+  });
+});
+
+describe('luz por empreendimento (extras do GLB leve)', () => {
+  it('sem campos: os valores de hoje, com as mesmas intensidades', () => {
+    expect(lightParams({ vidomo_luz: 'sol' })).toEqual(DEFAULT_LIGHT);
+    expect(lightParams(undefined)).toEqual(DEFAULT_LIGHT);
+    expect(lightIntensities(DEFAULT_LIGHT)).toEqual({ sun: SUN.intensity, sky: SKY.intensity });
+  });
+
+  it('lê azimute, altura e céu; campo inválido fica com o padrão', () => {
+    expect(
+      lightParams({ vidomo_sol_azimute: 165, vidomo_sol_altura: 40, vidomo_ceu: 0.55 }),
+    ).toEqual({ azimuthDeg: 165, elevationDeg: 40, sky: 0.55 });
+    const p = lightParams({ vidomo_sol_azimute: '165', vidomo_sol_altura: 120, vidomo_ceu: 2 });
+    expect(p.azimuthDeg).toBe(DEFAULT_LIGHT.azimuthDeg);
+    expect(p.elevationDeg).toBe(89);
+    expect(p.sky).toBe(0.95);
+    expect(lightParams({ vidomo_sol_azimute: -30 }).azimuthDeg).toBe(330);
+  });
+
+  it('teto ao sol continua na cor da marca com outro sol e céu', () => {
+    const p = { azimuthDeg: 165, elevationDeg: 40, sky: 0.55 };
+    expect(faceLight(new Vector3(0, 1, 0), 0, p)).toBeCloseTo(1, 6);
+    const it = lightIntensities(p);
+    expect(it.sky / Math.PI).toBeCloseTo(0.55, 9);
+  });
+
+  it('sol vindo do sul ilumina a face sul mais que a norte', () => {
+    const p = { azimuthDeg: 165, elevationDeg: 40, sky: 0.55 };
+    expect(faceLight(new Vector3(0, 0, 1), 0, p)).toBeGreaterThan(
+      faceLight(new Vector3(0, 0, -1), 0, p),
+    );
   });
 });

@@ -55,7 +55,7 @@ import {
   type InteriorSource,
 } from './interior';
 import { interiorLitMaterial, interiorMaterial, newLitSolidMaterial } from './InteriorLayer';
-import { ApartmentLights, testForcedLight, useLitModel } from './Lighting';
+import { ApartmentLights, modelLightParams, testForcedLight, useLitModel } from './Lighting';
 import { layoutLabels } from './labels';
 import { extractBuilding } from './scene-model';
 import { BRAND, PAPER_BACKGROUND } from './styles';
@@ -233,6 +233,7 @@ function Apartment({
     testForcedLight() ||
     (building.scene.userData as { vidomo_luz?: unknown }).vidomo_luz === 'sol' ||
     detailLit;
+  const lightParams = useMemo(() => modelLightParams(building.scene.userData), [building]);
   // Enquadramento do primeiro modelo mostrado; o detalhado não reenquadra.
   const [frame, setFrame] = useState<Frame | null>(null);
   const onFrame = useCallback((f: Frame) => setFrame((prev) => prev ?? f), []);
@@ -254,7 +255,7 @@ function Apartment({
 
   return (
     <>
-      {lit && <ApartmentLights />}
+      {lit && <ApartmentLights params={lightParams} />}
       {frame && (
         <ApartmentCamera bounds={frame.bounds} autoRotate={autoRotate} onInteract={onInteract} />
       )}

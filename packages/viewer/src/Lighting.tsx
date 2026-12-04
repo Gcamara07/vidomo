@@ -10,6 +10,10 @@
  *   da marca.
  * - Sol direcional alto, vindo do noroeste, com sombra suave (PCF com disco de Vogel, o
  *   "soft" do three 0.187); céu (hemisfério) fraco para o lado sem sol não ficar preto.
+ * - Por empreendimento (lightParams): a cena do GLB leve pode trazer, junto do vidomo_luz,
+ *   `vidomo_sol_azimute` (graus, 0 = norte do modelo, sentido horário), `vidomo_sol_altura`
+ *   (graus) e `vidomo_ceu` (fração da luz do teto ao sol que vem do céu, 0–1; o sol completa
+ *   o resto, e o teto ao sol continua na cor da marca). Sem os campos, os valores de hoje.
  * - A câmera da sombra cobre só os objetos que projetam sombra (e onde a sombra deles cai),
  *   não o terreno inteiro: mais resolução no lote.
  * - Sombra estática: o mapa só é refeito quando muda o conjunto de objetos que projetam
@@ -51,11 +55,64 @@ export const SUN = {
   intensity: 2.1 * SKY_LINEAR * Math.PI,
 } as const;
 
+/** Luz de um empreendimento: sol (azimute e altura, graus) e fração do céu (0–1). */
+export interface LightParams {
+  azimuthDeg: number;
+  elevationDeg: number;
+  sky: number;
+}
+
+/** Os valores de hoje (sem campos no GLB). */
+export const DEFAULT_LIGHT: LightParams = {
+  azimuthDeg: SUN.azimuthDeg,
+  elevationDeg: SUN.elevationDeg,
+  sky: SKY_LINEAR,
+};
+
+function finiteNumber(v: unknown): number | null {
+  return typeof v === 'number' && Number.isFinite(v) ? v : null;
+}
+
+/**
+ * Parâmetros da luz pelos extras da cena do GLB leve; campo ausente ou inválido fica com o
+ * valor de hoje. Altura entre 5° e 89°, céu entre 0,05 e 0,95.
+ */
+export function lightParams(extras: unknown): LightParams {
+  const e = (extras ?? {}) as Record<string, unknown>;
+  const az = finiteNumber(e.vidomo_sol_azimute);
+  const el = finiteNumber(e.vidomo_sol_altura);
+  const sky = finiteNumber(e.vidomo_ceu);
+  return {
+    azimuthDeg: az === null ? DEFAULT_LIGHT.azimuthDeg : ((az % 360) + 360) % 360,
+    elevationDeg: el === null ? DEFAULT_LIGHT.elevationDeg : Math.min(89, Math.max(5, el)),
+    sky: sky === null ? DEFAULT_LIGHT.sky : Math.min(0.95, Math.max(0.05, sky)),
+  };
+}
+
+function isDefaultLight(p: LightParams): boolean {
+  return (
+    p.azimuthDeg === DEFAULT_LIGHT.azimuthDeg &&
+    p.elevationDeg === DEFAULT_LIGHT.elevationDeg &&
+    p.sky === DEFAULT_LIGHT.sky
+  );
+}
+
+/**
+ * Intensidades (as do three) do sol e do céu: céu = fração × π; o sol completa o teto ao
+ * sol até 1 (céu + sol × sen(altura) = 1). Com os valores de hoje, exatamente SUN e SKY.
+ */
+export function lightIntensities(p: LightParams): { sun: number; sky: number } {
+  if (isDefaultLight(p)) return { sun: SUN.intensity, sky: SKY_INTENSITY };
+  const sin = Math.sin((p.elevationDeg * Math.PI) / 180);
+  return { sun: ((1 - p.sky) / sin) * Math.PI, sky: p.sky * Math.PI };
+}
+
 /** Céu (hemisfério): fraco, só para o lado sem sol e a sombra não ficarem pretos. */
+const SKY_INTENSITY = SKY_LINEAR * Math.PI;
 export const SKY = {
   sky: '#FFFFFF',
   ground: '#B8B2A6',
-  intensity: SKY_LINEAR * Math.PI,
+  intensity: SKY_INTENSITY,
 } as const;
 
 /** "Ver apartamento" com luz: céu extra (o interior não escurece), sem sombra. */
@@ -69,10 +126,12 @@ function linearLuminance(hex: string): number {
 }
 
 /** Luz (linear, 1 = cor da marca) numa face de normal n, sem sombra projetada. */
-export function faceLight(n: Vector3, extraSky = 0): number {
+export function faceLight(n: Vector3, extraSky = 0, params: LightParams = DEFAULT_LIGHT): number {
   const g = linearLuminance(SKY.ground);
-  const sky = ((SKY.intensity + extraSky) / Math.PI) * (g + (1 - g) * (0.5 * n.y + 0.5));
-  return sky + (SUN.intensity / Math.PI) * Math.max(0, n.dot(sunDirection()));
+  const it = lightIntensities(params);
+  const sky = ((it.sky + extraSky) / Math.PI) * (g + (1 - g) * (0.5 * n.y + 0.5));
+  const dir = sunDirection(params.azimuthDeg, params.elevationDeg);
+  return sky + (it.sun / Math.PI) * Math.max(0, n.dot(dir));
 }
 
 /**
@@ -83,10 +142,23 @@ const litModels = new Set<string>();
 const litListeners = new Set<() => void>();
 /**
  * Só para testes, sem mexer no GLB nem no Storage: globalThis.__VIDOMO_LUZ__ = 'sol' antes
- * de montar liga a luz como se o GLB leve tivesse extras.vidomo_luz = "sol".
+ * de montar liga a luz como se o GLB leve tivesse extras.vidomo_luz = "sol". Um objeto com
+ * os campos dos extras ({ vidomo_sol_azimute, vidomo_sol_altura, vidomo_ceu }) também liga
+ * e substitui esses campos.
  */
+function testLight(): unknown {
+  return (globalThis as { __VIDOMO_LUZ__?: unknown }).__VIDOMO_LUZ__;
+}
 export function testForcedLight(): boolean {
-  return (globalThis as { __VIDOMO_LUZ__?: unknown }).__VIDOMO_LUZ__ === 'sol';
+  const t = testLight();
+  return t === 'sol' || (typeof t === 'object' && t !== null);
+}
+
+/** Parâmetros da luz do GLB leve (extras da cena), com o switch de teste por cima. */
+export function modelLightParams(sceneExtras: unknown): LightParams {
+  const t = testLight();
+  const over = typeof t === 'object' && t !== null ? t : {};
+  return lightParams({ ...(sceneExtras as object | undefined), ...over });
 }
 
 export function markLitModel(url: string) {
@@ -113,7 +185,10 @@ const FPS_WINDOW_S = 2;
 const GAP_S = 0.25;
 
 /** Direção (unitária) do ponto para o sol. Norte = −Z (Blender +Y), leste = +X. */
-export function sunDirection(azimuthDeg = SUN.azimuthDeg, elevationDeg = SUN.elevationDeg) {
+export function sunDirection(
+  azimuthDeg: number = SUN.azimuthDeg,
+  elevationDeg: number = SUN.elevationDeg,
+) {
   const az = (azimuthDeg * Math.PI) / 180;
   const el = (elevationDeg * Math.PI) / 180;
   return new Vector3(Math.sin(az) * Math.cos(el), Math.sin(el), -Math.cos(az) * Math.cos(el));
@@ -194,12 +269,21 @@ function casterSignature(scene: Scene): number {
 export interface SunLightProps {
   /** Caixa dos objetos que projetam sombra (mundo). */
   casters: Box3;
+  /** Sol e céu do empreendimento (lightParams); padrão: os de hoje. */
+  params?: LightParams;
   shadows: ShadowMode;
   /** A sombra desligou sozinha (qualidade adaptativa). */
   onShadowsOff?: () => void;
 }
 
-export function SunLight({ casters, shadows, onShadowsOff }: SunLightProps) {
+export function SunLight({
+  casters,
+  params = DEFAULT_LIGHT,
+  shadows,
+  onShadowsOff,
+}: SunLightProps) {
+  const { azimuthDeg, elevationDeg } = params;
+  const intensity = lightIntensities(params);
   const get = useThree((s) => s.get);
   const invalidate = useThree((s) => s.invalidate);
   const sunRef = useRef<DirectionalLight>(null);
@@ -217,7 +301,7 @@ export function SunLight({ casters, shadows, onShadowsOff }: SunLightProps) {
   useLayoutEffect(() => {
     const sun = sunRef.current;
     if (!sun) return;
-    const f = fitShadowFrustum(casters, sunDirection());
+    const f = fitShadowFrustum(casters, sunDirection(azimuthDeg, elevationDeg));
     sun.position.copy(f.position);
     sun.target.position.copy(f.target);
     sun.target.updateMatrixWorld();
@@ -239,7 +323,7 @@ export function SunLight({ casters, shadows, onShadowsOff }: SunLightProps) {
     sun.shadow.map = null;
     get().gl.shadowMap.needsUpdate = true;
     invalidate();
-  }, [casters, get, invalidate]);
+  }, [casters, azimuthDeg, elevationDeg, get, invalidate]);
 
   useLayoutEffect(() => {
     const sun = sunRef.current;
@@ -286,27 +370,32 @@ export function SunLight({ casters, shadows, onShadowsOff }: SunLightProps) {
         ref={sunRef}
         name="vidomo_sol"
         color={SUN.color}
-        intensity={SUN.intensity}
+        intensity={intensity.sun}
       />
-      <hemisphereLight name="vidomo_ceu" args={[SKY.sky, SKY.ground, SKY.intensity]} />
+      <hemisphereLight name="vidomo_ceu" args={[SKY.sky, SKY.ground, intensity.sky]} />
     </>
   );
 }
 
 /** Luz do "Ver apartamento": o mesmo sol e céu do condomínio, céu um pouco mais forte, sem sombra. */
-export function ApartmentLights() {
-  const sun = useMemo(() => sunDirection().multiplyScalar(50), []);
+export function ApartmentLights({ params = DEFAULT_LIGHT }: { params?: LightParams }) {
+  const { azimuthDeg, elevationDeg } = params;
+  const sun = useMemo(
+    () => sunDirection(azimuthDeg, elevationDeg).multiplyScalar(50),
+    [azimuthDeg, elevationDeg],
+  );
+  const intensity = lightIntensities(params);
   return (
     <>
       <directionalLight
         name="vidomo_sol"
         position={sun}
         color={SUN.color}
-        intensity={SUN.intensity}
+        intensity={intensity.sun}
       />
       <hemisphereLight
         name="vidomo_ceu"
-        args={[SKY.sky, SKY.ground, SKY.intensity + APARTMENT_EXTRA_SKY]}
+        args={[SKY.sky, SKY.ground, intensity.sky + APARTMENT_EXTRA_SKY]}
       />
     </>
   );

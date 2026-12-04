@@ -38,6 +38,7 @@ interface PageProps {
     andar?: string | string[];
     bloco?: string | string[];
     ver?: string | string[];
+    vista?: string | string[];
   }>;
 }
 
@@ -56,7 +57,7 @@ export async function generateMetadata({ params }: PageProps): Promise<Metadata>
 
 export default async function DevelopmentPage({ params, searchParams }: PageProps) {
   const { slug } = await params;
-  const { debug, u, andar, bloco, ver } = await searchParams;
+  const { debug, u, andar, bloco, ver, vista } = await searchParams;
   const [development, units, contact, unitTypes] = await Promise.all([
     getDevelopment(slug),
     fetchPublicUnits(publicServerClient(), slug),
@@ -91,6 +92,7 @@ export default async function DevelopmentPage({ params, searchParams }: PageProp
       // Origem do lead: aberta pelo link de uma unidade (?u=) ou navegando pelo portal.
       leadSource={initialNav.selected ? 'unit_link' : 'portal'}
       debug={debug === '1'}
+      initialVista={vista === 'geral' || vista === 'lazer' ? vista : null}
     />
   );
 }

@@ -1,8 +1,8 @@
 'use client';
 // Só tipos: o viewer (three.js) chega pelo dynamic() abaixo.
-import type { ViewerMode, ViewerStats } from '@vidomo/viewer';
+import type { ViewerMode, ViewerStats, ViewerViewState } from '@vidomo/viewer';
 import { floorKeyOfUnit, parseFloorKey } from '@vidomo/viewer/naming';
-import type { UnitStatus, ViewerManifest, ViewInsets } from '@vidomo/viewer/types';
+import type { UnitStatus, ViewerManifest, ViewerVista, ViewInsets } from '@vidomo/viewer/types';
 import dynamic from 'next/dynamic';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -84,7 +84,12 @@ export interface DevelopmentExplorerProps {
   leadSource?: LeadSource;
   /** ?debug=1: mostra o contador de fps. */
   debug?: boolean;
+  /** Vista pronta do link (?vista=geral / ?vista=lazer), só no modo edifício. */
+  initialVista?: ViewerVista | null;
 }
+
+/** Botões das vistas prontas do condomínio (o viewer diz quais o modelo tem). */
+const VISTA_LABELS: Record<ViewerVista, string> = { geral: 'Visão geral', lazer: 'Lazer' };
 
 export function DevelopmentExplorer({
   slug,
@@ -99,6 +104,7 @@ export function DevelopmentExplorer({
   contact = null,
   leadSource = 'portal',
   debug = false,
+  initialVista = null,
 }: DevelopmentExplorerProps) {
   // O tempo real (supabase-js) só conecta depois que o prédio fica interativo, para não
   // disputar banda com o three.js; com limite de LIVE_FALLBACK_MS se o 3D demorar ou falhar.
@@ -117,6 +123,11 @@ export function DevelopmentExplorer({
   // "Ver apartamento" aberto para a unidade selecionada (?ver=1 no link).
   const [apartment, setApartment] = useState(initialNav.apartment === true);
   const [filters, setFilters] = useState<Filters>(() => defaultFilters(initialUnits));
+  // Vista pronta do condomínio (visão geral, lazer): some quando o comprador mexe na câmera.
+  const [vista, setVista] = useState<ViewerVista | null>(
+    initialNav.mode === 'building' ? initialVista : null,
+  );
+  const [vistas, setVistas] = useState<ViewerVista[]>([]);
 
   const [ready, setReady] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -236,11 +247,16 @@ export function DevelopmentExplorer({
   // A URL acompanha a navegação (sem recarregar): "Copiar link" copia a vista atual, e um
   // link inválido some da barra de endereço ao cair no modo edifício.
   useEffect(() => {
-    const search = searchFor(
-      window.location.search,
-      { mode, activeTower, activeFloor, selected, apartment: apartmentOpen },
-      units,
+    const params = new URLSearchParams(
+      searchFor(
+        window.location.search,
+        { mode, activeTower, activeFloor, selected, apartment: apartmentOpen },
+        units,
+      ),
     );
+    if (mode === 'building' && vista) params.set('vista', vista);
+    else params.delete('vista');
+    const search = params.size ? `?${params.toString()}` : '';
     if (search !== window.location.search) {
       window.history.replaceState(
         null,
@@ -248,7 +264,7 @@ export function DevelopmentExplorer({
         `${window.location.pathname}${search}${window.location.hash}`,
       );
     }
-  }, [mode, activeTower, activeFloor, selected, apartmentOpen, units]);
+  }, [mode, activeTower, activeFloor, selected, apartmentOpen, units, vista]);
 
   const onToggleStatus = useCallback(
     (s: UnitStatus) => setFilters((f) => ({ ...f, statuses: toggleIn(f.statuses, s) })),
@@ -265,9 +281,11 @@ export function DevelopmentExplorer({
     setLiveEnabled(true);
     setReadyMs(performance.mark('vidomo:viewer-ready').startTime);
   }, []);
-  // Marca de medição: a câmera terminou uma transição (troca de modo/andar).
-  const onViewSettled = useCallback(() => {
+  // Marca de medição: a câmera terminou uma transição (troca de modo/andar). Mexer na câmera
+  // sai da vista pronta (o botão deixa de estar marcado e o ?vista= sai do link).
+  const onViewSettled = useCallback((state: ViewerViewState) => {
     performance.mark('vidomo:view-settled');
+    if (state.vista === null) setVista(null);
   }, []);
   const onDetailReady = useCallback(() => {
     setDetailMs(performance.mark('vidomo:detail-ready').startTime);
@@ -348,8 +366,31 @@ export function DevelopmentExplorer({
             onInteriorsReady={onInteriorsReady}
             onStats={debug ? onStats : undefined}
             autoRotate={autoRotate}
+            vista={mode === 'building' ? vista : null}
+            onVistas={setVistas}
             className={styles.viewer}
           />
+        )}
+        {ready && !error && mode === 'building' && !details && vistas.length > 0 && (
+          <div
+            className={styles.vistas}
+            role="group"
+            aria-label="Vistas do condomínio"
+            // Celular: logo abaixo do cabeçalho (longe dos andares e da ficha, embaixo).
+            style={isDesktop ? undefined : { top: panelSize.height + INSET_GAP }}
+          >
+            {vistas.map((v) => (
+              <button
+                key={v}
+                type="button"
+                className={styles.vistaBtn}
+                aria-pressed={vista === v}
+                onClick={() => setVista(v)}
+              >
+                {VISTA_LABELS[v]}
+              </button>
+            ))}
+          </div>
         )}
         {(!ready || error || !manifest) && (
           <ViewerPlaceholder

@@ -55,7 +55,7 @@ import {
   type InteriorSource,
 } from './interior';
 import { interiorLitMaterial, interiorMaterial, newLitSolidMaterial } from './InteriorLayer';
-import { ApartmentLights, useLitModel } from './Lighting';
+import { ApartmentLights, testForcedLight, useLitModel } from './Lighting';
 import { layoutLabels } from './labels';
 import { extractBuilding } from './scene-model';
 import { BRAND, PAPER_BACKGROUND } from './styles';
@@ -85,6 +85,8 @@ export interface ApartmentViewerProps {
   onError?: (error: Error) => void;
   /** Texto da área de cada etiqueta (padrão: "20,9 m²"). */
   formatArea?: (m2: number) => string;
+  /** Contorno técnico (linhas Musgo claras) nas peças do interior. Padrão: false. */
+  contornos?: boolean;
   className?: string;
   style?: CSSProperties;
 }
@@ -106,6 +108,7 @@ export function ApartmentViewer({
   onReady,
   onError,
   formatArea = defaultFormatArea,
+  contornos = false,
   className,
   style,
 }: ApartmentViewerProps) {
@@ -139,6 +142,7 @@ export function ApartmentViewer({
               autoRotate={autoRotate}
               onInteract={onInteract}
               onReady={onReady}
+              contornos={contornos}
               labelEls={labelEls}
             />
           </Suspense>
@@ -184,6 +188,7 @@ function Apartment({
   autoRotate,
   onInteract,
   onReady,
+  contornos,
   labelEls,
 }: {
   manifest: ViewerManifest;
@@ -192,6 +197,7 @@ function Apartment({
   autoRotate: boolean;
   onInteract?: () => void;
   onReady?: () => void;
+  contornos: boolean;
   labelEls: { current: (HTMLDivElement | null)[] };
 }) {
   const typeKey = manifest.unitTypes?.[unitKey];
@@ -224,7 +230,9 @@ function Apartment({
   // Luz quando o prédio tem luz: o GLB leve (já lido) pede, ou o de detalhes marcou ao ler.
   const detailLit = useLitModel(manifest.detailModelUrl);
   const lit =
-    (building.scene.userData as { vidomo_luz?: unknown }).vidomo_luz === 'sol' || detailLit;
+    testForcedLight() ||
+    (building.scene.userData as { vidomo_luz?: unknown }).vidomo_luz === 'sol' ||
+    detailLit;
   // Enquadramento do primeiro modelo mostrado; o detalhado não reenquadra.
   const [frame, setFrame] = useState<Frame | null>(null);
   const onFrame = useCallback((f: Frame) => setFrame((prev) => prev ?? f), []);
@@ -256,6 +264,7 @@ function Apartment({
             <ApartmentModel
               source={preview}
               lit={lit}
+              contornos={contornos}
               fit={fit}
               frame={frame}
               onFrame={onFrame}
@@ -267,6 +276,7 @@ function Apartment({
         <DetailedApartment
           url={ref.detailUrl}
           lit={lit}
+          contornos={contornos}
           fit={fit}
           frame={frame}
           onFrame={onFrame}
@@ -281,6 +291,8 @@ function Apartment({
 interface ModelProps {
   /** Acervo (KIT_*) com luz (Lambert). */
   lit: boolean;
+  /** Contorno técnico das peças. */
+  contornos: boolean;
   fit: UnitFit;
   frame: Frame | null;
   onFrame: (f: Frame) => void;
@@ -291,7 +303,10 @@ interface ModelProps {
 /** Interior detalhado: baixa (e decodifica) aqui; suspende até ficar pronto. */
 function DetailedApartment({ url, ...props }: ModelProps & { url: string }) {
   const detail = useGLTF(url, DRACO.path, true);
-  const source = useMemo(() => extractInterior(detail.scene), [detail.scene]);
+  const source = useMemo(
+    () => extractInterior(detail.scene, { edges: props.contornos }),
+    [detail.scene, props.contornos],
+  );
   return <ApartmentModel source={source} {...props} />;
 }
 
@@ -299,6 +314,7 @@ function DetailedApartment({ url, ...props }: ModelProps & { url: string }) {
 function ApartmentModel({
   source,
   lit,
+  contornos,
   fit,
   frame,
   onFrame,
@@ -390,7 +406,9 @@ function ApartmentModel({
       {meshes.textured.map((t) => (
         <mesh key={t.key} geometry={t.geometry} material={t.material} />
       ))}
-      <BatchEdges positions={meshes.solid.edges} color={BRAND.musgo} clip={null} opacity={0.45} />
+      {contornos && meshes.solid.edges.length > 0 && (
+        <BatchEdges positions={meshes.solid.edges} color={BRAND.musgo} clip={null} opacity={0.45} />
+      )}
       <mesh geometry={meshes.glass.geometry} material={materials.glass} renderOrder={3} />
     </group>
   );

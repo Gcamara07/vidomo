@@ -81,6 +81,14 @@ export function faceLight(n: Vector3, extraSky = 0): number {
  */
 const litModels = new Set<string>();
 const litListeners = new Set<() => void>();
+/**
+ * Só para testes, sem mexer no GLB nem no Storage: globalThis.__VIDOMO_LUZ__ = 'sol' antes
+ * de montar liga a luz como se o GLB leve tivesse extras.vidomo_luz = "sol".
+ */
+export function testForcedLight(): boolean {
+  return (globalThis as { __VIDOMO_LUZ__?: unknown }).__VIDOMO_LUZ__ === 'sol';
+}
+
 export function markLitModel(url: string) {
   if (litModels.has(url)) return;
   litModels.add(url);

@@ -42,6 +42,7 @@ import {
 } from 'react';
 import {
   Box3,
+  BufferAttribute,
   DoubleSide,
   Mesh,
   MeshBasicMaterial,
@@ -71,11 +72,17 @@ import {
 import {
   azimuthOf,
   clampToBounds,
+  computeAreaView,
   computeFloorFraming,
   computeFraming,
   easeInOutCubic,
+  leisureBounds,
   lerpVec3,
+  LEISURE_VIEW_ELEVATION,
+  siteBounds,
+  SITE_VIEW_ELEVATION,
   transitionMs,
+  type Bounds,
   type Framing,
 } from './camera';
 import { BatchEdges } from './edges';
@@ -96,7 +103,7 @@ import {
   type InteriorUnitGeometry,
 } from './interior';
 import { DRACO } from './draco';
-import { markLitModel, SunLight, type ShadowMode } from './Lighting';
+import { markLitModel, SunLight, testForcedLight, type ShadowMode } from './Lighting';
 import { InteriorLayer, type InteriorUnit } from './InteriorLayer';
 import { clipRange, computeFloorLevels } from './floors';
 import {
@@ -129,6 +136,14 @@ import {
   type TowerInfo,
 } from './towers';
 import { BRAND, PAPER_BACKGROUND, SELECTED_APPEARANCE, unitAppearance } from './styles';
+import {
+  applyTreeFade,
+  isTreeImpostor,
+  treeBox,
+  treeDepthMaterial,
+  TreeFade,
+  type TreeBox,
+} from './trees';
 import type {
   CameraPreset,
   UnitStatus,
@@ -136,10 +151,11 @@ import type {
   Vec3,
   ViewerManifest,
   ViewerMode,
+  ViewerVista,
   ViewInsets,
 } from './types';
 
-export type { ViewerMode } from './types';
+export type { ViewerMode, ViewerVista } from './types';
 
 /** Estado do viewer, serializável (JSON): para guardar, compartilhar ou restaurar a vista. */
 export interface ViewerViewState {
@@ -149,6 +165,8 @@ export interface ViewerViewState {
   /** object_key do andar ativo (ex.: 'TA__F08') ou null fora do modo andar. */
   activeFloor: string | null;
   selectedUnit: string | null;
+  /** Vista pronta em que a câmera está (null depois que o usuário mexe nela). */
+  vista: ViewerVista | null;
   camera: CameraPreset;
 }
 
@@ -214,6 +232,20 @@ export interface ViewerProps {
   /** Gira a câmera sozinho (útil para medir fps no aparelho). */
   autoRotate?: boolean;
   /**
+   * Contorno técnico (linhas Musgo) nas quinas dos prédios, lajes, entorno, detalhes e
+   * interiores. Padrão: false. O contorno das unidades por status (Musgo 1px) e o da
+   * selecionada (Nanquim 3px) ficam sempre.
+   */
+  contornos?: boolean;
+  /**
+   * Vista pronta do modo edifício ('geral' ou 'lazer'): a câmera vai até ela com transição
+   * suave (ou começa nela, na montagem). Mexer na câmera sai da vista (onViewChange traz
+   * `vista: null`); para voltar, o app passa null e depois a vista de novo.
+   */
+  vista?: ViewerVista | null;
+  /** Vistas prontas que o modelo oferece (ex.: sem áreas comuns planas, não há 'lazer'). */
+  onVistas?: (vistas: ViewerVista[]) => void;
+  /**
    * Sombra do sol (só em modelos com luz: extras.vidomo_luz = "sol" no GLB de detalhes).
    * 'auto' (padrão): desliga sozinha abaixo de ~40 fps; 'on'/'off' fixam. Para testes sem
    * mexer no app: globalThis.__VIDOMO_SHADOWS__ = 'on' | 'off' antes de montar.
@@ -268,6 +300,9 @@ export function Viewer({
   onInteriorsReady,
   onStats,
   autoRotate = false,
+  contornos = false,
+  vista = null,
+  onVistas,
   shadows = defaultShadowMode(),
   insets,
   className,
@@ -326,6 +361,9 @@ export function Viewer({
               onDetailError={onDetailError}
               onInteriorsReady={onInteriorsReady}
               autoRotate={autoRotate}
+              contornos={contornos}
+              vista={vista}
+              onVistas={onVistas}
               shadows={shadows}
               insets={insetsKey}
             />
@@ -369,6 +407,9 @@ interface BuildingProps {
   onDetailError?: (error: Error) => void;
   onInteriorsReady?: (floorKey: string) => void;
   autoRotate: boolean;
+  contornos: boolean;
+  vista: ViewerVista | null;
+  onVistas?: (vistas: ViewerVista[]) => void;
   shadows: ShadowMode;
   /** "top,right,bottom,left" em px. */
   insets: string;
@@ -452,6 +493,9 @@ function Building({
   onDetailError,
   onInteriorsReady,
   autoRotate,
+  contornos,
+  vista,
+  onVistas,
   shadows,
   insets,
 }: BuildingProps) {
@@ -544,7 +588,8 @@ function Building({
   // Luz (Lighting.tsx): ligada desde o início quando o GLB leve pede (extras.vidomo_luz =
   // "sol" na cena: chega primeiro, nada é remontado depois); o de detalhes confirma e amplia
   // a caixa do que projeta sombra (antes dele, a do prédio).
-  const leveLit = (gltf.scene.userData as { vidomo_luz?: unknown }).vidomo_luz === 'sol';
+  const leveLit =
+    testForcedLight() || (gltf.scene.userData as { vidomo_luz?: unknown }).vidomo_luz === 'sol';
   const [sunCasters, setSunCasters] = useState<Box3 | null>(null);
   const lit = leveLit || sunCasters !== null;
   const shadowBox = useMemo(
@@ -573,6 +618,39 @@ function Building({
     }),
     [model],
   );
+
+  // Terreno (o alvo da órbita anda por ele no modo edifício) e áreas das vistas prontas.
+  const site = useMemo(
+    () =>
+      siteBounds({
+        min: model.bounds.min.toArray() as Vec3,
+        max: model.bounds.max.toArray() as Vec3,
+      }),
+    [model],
+  );
+  // Áreas comuns (AMENITY__) do modelo leve e, quando chegar, do de detalhes.
+  const [detailAmenities, setDetailAmenities] = useState<Bounds[]>([]);
+  const leisure = useMemo(
+    () =>
+      leisureBounds([
+        ...model.structure.filter((p) => p.kind === 'amenity').map(partBox),
+        ...detailAmenities,
+      ]),
+    [model, detailAmenities],
+  );
+  const vistas = useMemo<ViewerVista[]>(
+    () => (leisure || manifest.cameras?.lazer ? ['geral', 'lazer'] : ['geral']),
+    [leisure, manifest.cameras?.lazer],
+  );
+  const onVistasRef = useRef(onVistas);
+  useLayoutEffect(() => {
+    onVistasRef.current = onVistas;
+  });
+  useEffect(() => {
+    onVistasRef.current?.(vistas);
+  }, [vistas]);
+  // Vista pedida que o modelo não tem (ex.: 'lazer' sem áreas comuns planas): ignorada.
+  const activeVista = vista && vistas.includes(vista) ? vista : null;
 
   // Eventos com os valores mais recentes (sem recriar handlers a cada render).
   const latestValues = {
@@ -629,20 +707,21 @@ function Building({
     [suggestTower],
   );
 
-  const emitView = useCallback((camera: CameraPreset) => {
+  const emitView = useCallback((camera: CameraPreset, vistaNow: ViewerVista | null) => {
     const { view: v, selectedUnit: s } = latest.current;
     callbacks.current.onViewChange?.({
       mode: v.mode,
       activeTower: v.mode === 'building' ? null : (v.tower?.key ?? null),
       activeFloor: v.floor?.key ?? null,
       selectedUnit: s,
+      vista: v.mode === 'building' ? vistaNow : null,
       camera,
     });
   }, []);
   const onTransitionEnd = useCallback(
-    (camera: CameraPreset) => {
+    (camera: CameraPreset, vistaNow: ViewerVista | null) => {
       callbacks.current.onModeChange?.(latest.current.view.mode);
-      emitView(camera);
+      emitView(camera, vistaNow);
     },
     [emitView],
   );
@@ -699,14 +778,16 @@ function Building({
       })),
     [model],
   );
+  // Contorno técnico (prop contornos): sem ele, as arestas nem são calculadas.
+  const edgeThreshold = contornos ? 15 : null;
   const slabItems = useMemo(
     () =>
       model.floors.map((part, i) => ({
         key: part.objectKey ?? `~f${i}`,
         part,
-        arrays: partArrays(part.geometry, part.matrix, 15),
+        arrays: partArrays(part.geometry, part.matrix, edgeThreshold),
       })),
-    [model],
+    [model, edgeThreshold],
   );
   const structureItems = useMemo(
     () =>
@@ -720,9 +801,9 @@ function Building({
           // andar com maquetes) e transparentes ao toque (a caixa da unidade atrás recebe).
           facade: isFacade(p.part.name),
           source: p.part.sourceMaterial,
-          arrays: partArrays(p.part.geometry, p.part.matrix, 15),
+          arrays: partArrays(p.part.geometry, p.part.matrix, edgeThreshold),
         })),
-    [structure],
+    [structure, edgeThreshold],
   );
   // Vidros da fachada por unidade (VIDRO__): o status vai para eles; a caixa da unidade fica
   // invisível, só como alvo do toque. Sem VIDRO__, tudo como antes (caixa colorida).
@@ -731,7 +812,8 @@ function Building({
       model.glass.map((part) => ({
         key: part.objectKey!,
         part,
-        arrays: partArrays(part.geometry, part.matrix, 15),
+        // Vidros não têm contorno (o da selecionada sai da caixa da unidade).
+        arrays: partArrays(part.geometry, part.matrix, null),
       })),
     [model],
   );
@@ -1002,6 +1084,9 @@ function Building({
     <>
       <CameraRig
         bounds={bounds}
+        site={site}
+        leisure={leisure}
+        vista={activeVista}
         manifest={manifest}
         view={view}
         towerAzimuth={towerAzimuth}
@@ -1026,6 +1111,8 @@ function Building({
               onReady={onDetailReady}
               modelLit={leveLit}
               onLighting={setSunCasters}
+              onAmenities={setDetailAmenities}
+              contornos={contornos}
             />
           </Suspense>
         </ErrorBoundary>
@@ -1039,7 +1126,7 @@ function Building({
             part={part}
             material={lit ? materials.lit.site : materials.site}
             blocking
-            threshold={15}
+            threshold={contornos ? 15 : null}
             shadows={lit}
           />
         ) : null,
@@ -1051,7 +1138,7 @@ function Building({
           material={lit ? materials.lit.structure : materials.structure}
           castShadow={lit}
           receiveShadow={lit}
-          edgeColor={BRAND.musgo}
+          edgeColor={contornos ? BRAND.musgo : null}
           edgeClip={clipPlanes}
           raycast="clipped"
           rangeRef={rangeRef}
@@ -1066,7 +1153,7 @@ function Building({
           material={facadeMaterial}
           castShadow={lit}
           receiveShadow={lit}
-          edgeColor={BRAND.musgo}
+          edgeColor={contornos ? BRAND.musgo : null}
           edgeClip={facadeClip}
           lowerPass={isFloorMode ? materials.lowerClipped : null}
         />
@@ -1096,7 +1183,7 @@ function Building({
             signature={`${modelId}|${b.signature}`}
             items={b.items}
             material={st.material}
-            edgeColor={st.edgeColor}
+            edgeColor={contornos ? st.edgeColor : null}
             raycast={st.raycast}
             onTap={st.tappable ? onTapFloor : undefined}
             pointer={st.tappable}
@@ -1154,7 +1241,12 @@ function Building({
             }}
           >
             <Suspense fallback={null}>
-              <InteriorLoader type={type} url={ref.simpleUrl} onLoad={onInteriorLoad} />
+              <InteriorLoader
+                type={type}
+                url={ref.simpleUrl}
+                edges={contornos}
+                onLoad={onInteriorLoad}
+              />
             </Suspense>
           </ErrorBoundary>
         ) : null;
@@ -1326,14 +1418,17 @@ function applyMorphState({
 function InteriorLoader({
   type,
   url,
+  edges,
   onLoad,
 }: {
   type: string;
   url: string;
+  /** Calcula o contorno técnico das peças (prop contornos). */
+  edges: boolean;
   onLoad: (type: string, src: InteriorSource) => void;
 }) {
   const gltf = useGLTF(url, DRACO.path, true);
-  const src = useMemo(() => extractInterior(gltf.scene), [gltf.scene]);
+  const src = useMemo(() => extractInterior(gltf.scene, { edges }), [gltf.scene, edges]);
   useEffect(() => {
     rememberInterior(url, src);
     onLoad(type, src);
@@ -1487,6 +1582,8 @@ function DetailLayer({
   onReady,
   modelLit,
   onLighting,
+  onAmenities,
+  contornos,
 }: {
   url: string;
   manifest: ViewerManifest;
@@ -1499,6 +1596,10 @@ function DetailLayer({
   modelLit?: boolean;
   /** Modelo com luz (extras.vidomo_luz = "sol"): caixa dos objetos que projetam sombra. */
   onLighting?: (casters: Box3 | null) => void;
+  /** Áreas comuns (AMENITY__) do arquivo de detalhes: entram na vista "lazer". */
+  onAmenities?: (boxes: Bounds[]) => void;
+  /** Contorno técnico (prop contornos do viewer). */
+  contornos: boolean;
 }) {
   const gltf = useGLTF(url, DRACO.path, true);
   // Luz por configuração no arquivo (cena do GLB leve ou de detalhes), nunca por cliente.
@@ -1526,6 +1627,14 @@ function DetailLayer({
     }
     const id = requestAnimationFrame(() => onReadyRef.current?.());
     return () => cancelAnimationFrame(id);
+  }, [model]);
+  const onAmenitiesRef = useRef(onAmenities);
+  useLayoutEffect(() => {
+    onAmenitiesRef.current = onAmenities;
+  });
+  useEffect(() => {
+    const boxes = model.structure.filter((p) => p.kind === 'amenity').map(partBox);
+    if (boxes.length) onAmenitiesRef.current?.(boxes);
   }, [model]);
 
   // Malha única com vários blocos (ex.: VIS__ESQUADRIAS) vira uma peça por bloco: cada
@@ -1570,6 +1679,41 @@ function DetailLayer({
     onLightingRef.current?.(casters.isEmpty() ? null : casters);
   }, [lit, parts]);
 
+  // Lotes: materiais opacos sem textura viram um lote só por zona, com a cor gravada nos
+  // vértices (caixilhos, móveis das varandas e afins não somam um draw call por material);
+  // os outros (textura, transparência), um lote por material. Blocos em silhueta saem.
+  const items = useMemo(
+    () =>
+      parts.map((p, i) => {
+        // Sem contorno em recorte/transparência (desenharia o quadrado do impostor).
+        const alpha = isAlphaMaterial(p.part.sourceMaterial);
+        const arrays = partArrays(p.part.geometry, p.part.matrix, contornos && !alpha ? 30 : null);
+        const merged = mergeableMaterial(p.part.sourceMaterial);
+        return {
+          key: `~d${i}`,
+          piece: p,
+          merged,
+          caster: castsShadow(p.part),
+          arrays: merged ? withMaterialColor(arrays, p.part.sourceMaterial) : arrays,
+        };
+      }),
+    [parts, contornos],
+  );
+
+  // Árvores em impostor (IMP_*): uma por peça, com o índice gravado nos vértices; somem com
+  // um fade quando tapam a vista (trees.ts), no material e na sombra.
+  const trees = useMemo(() => {
+    const index = new Map<string, number>();
+    const boxes: TreeBox[] = [];
+    for (const it of items) {
+      if (!isTreeImpostor(it.piece.part.sourceMaterial)) continue;
+      index.set(it.key, boxes.length);
+      boxes.push(treeBox(it.arrays.position));
+    }
+    return boxes.length ? { index, fade: new TreeFade(boxes) } : null;
+  }, [items]);
+  useEffect(() => () => trees?.fade.dispose(), [trees]);
+
   // Um material por material do GLB e por zona: a torre usa os planos de corte da estrutura;
   // o entorno, nunca. Com luz: Lambert (menos os sem luz por natureza, como os IMP_*).
   const flat = useMemo(() => {
@@ -1581,41 +1725,37 @@ function DetailLayer({
         const m = lit && !isUnlitSource(src) ? toLitMaterial(src) : toFlatMaterial(src);
         if (zone === 'tower')
           m.clippingPlanes = [materials.planes.detailTop, materials.planes.bottom];
+        if (trees && isTreeImpostor(src)) applyTreeFade(m, trees.fade.texture, trees.fade.count);
         byKey.set(key, m);
       }
     }
     return byKey;
-  }, [parts, materials, lit]);
+  }, [parts, materials, lit, trees]);
   useEffect(
     () => () => {
       for (const m of flat.values()) m.dispose();
     },
     [flat],
   );
+  // Sombra das árvores (com luz): o recorte da textura e o mesmo fade.
+  const treeDepth = useMemo(() => {
+    const byMaterial = new Map<Material, Material>();
+    if (!trees || !lit) return byMaterial;
+    for (const [, m] of flat) {
+      if (isTreeImpostor(m))
+        byMaterial.set(m, treeDepthMaterial(m, trees.fade.texture, trees.fade.count));
+    }
+    return byMaterial;
+  }, [flat, trees, lit]);
+  useEffect(
+    () => () => {
+      for (const m of treeDepth.values()) m.dispose();
+    },
+    [treeDepth],
+  );
   const materialFor = (part: ScenePart, zone: PartZone) =>
     (part.sourceMaterial && flat.get(`${part.sourceMaterial.uuid}|${zone}`)) ||
     (zone === 'site' ? materials.site : materials.structure);
-
-  // Lotes: materiais opacos sem textura viram um lote só por zona, com a cor gravada nos
-  // vértices (caixilhos, móveis das varandas e afins não somam um draw call por material);
-  // os outros (textura, transparência), um lote por material. Blocos em silhueta saem.
-  const items = useMemo(
-    () =>
-      parts.map((p, i) => {
-        // Sem contorno em recorte/transparência (desenharia o quadrado do impostor).
-        const alpha = isAlphaMaterial(p.part.sourceMaterial);
-        const arrays = partArrays(p.part.geometry, p.part.matrix, alpha ? null : 30);
-        const merged = mergeableMaterial(p.part.sourceMaterial);
-        return {
-          key: `~d${i}`,
-          piece: p,
-          merged,
-          caster: castsShadow(p.part),
-          arrays: merged ? withMaterialColor(arrays, p.part.sourceMaterial) : arrays,
-        };
-      }),
-    [parts],
-  );
   const batches = useMemo(
     () =>
       groupBatches(items, (it) => {
@@ -1655,6 +1795,7 @@ function DetailLayer({
 
   return (
     <>
+      {trees && treeFadeEnabled() && <TreeFadeDriver fade={trees.fade} />}
       {ghosts && <GhostLayer geometries={ghosts} cut={cut} materials={materials} />}
       {[...batches].map(([group, b]) => {
         const tower = group.startsWith('tower|');
@@ -1662,6 +1803,7 @@ function DetailLayer({
         const material = /\|merged(\||$)/.test(group)
           ? mergedMaterials[tower ? 'tower' : 'site']
           : materialFor(first.part, first.zone);
+        const isTree = !!trees && isTreeImpostor(first.part.sourceMaterial);
         return (
           <Batch
             key={group}
@@ -1672,8 +1814,10 @@ function DetailLayer({
             // transparências; recebe quem tem luz.
             castShadow={lit && group.endsWith('|sombra')}
             receiveShadow={lit && needsNormals(material)}
-            edgeColor={BRAND.musgo}
+            edgeColor={contornos ? BRAND.musgo : null}
             edgeClip={tower ? clipPlanes : null}
+            treeIndex={isTree ? trees.index : null}
+            depthMaterial={isTree ? (treeDepth.get(material) ?? null) : null}
             raycast="none"
             lowerPass={
               tower && showLower && !isAlphaMaterial(first.part.sourceMaterial)
@@ -1732,7 +1876,8 @@ const SitePart = memo(function SitePart({
   part: ScenePart;
   material: Material;
   blocking: boolean;
-  threshold: number;
+  /** Ângulo do contorno técnico; null = sem contorno. */
+  threshold: number | null;
   /** Com luz: projeta e recebe sombra. */
   shadows?: boolean;
 }) {
@@ -1750,7 +1895,7 @@ const SitePart = memo(function SitePart({
       raycast={blocking ? undefined : noRaycast}
       onClick={blocking ? stop : undefined}
     >
-      <Edges color={BRAND.musgo} lineWidth={1} threshold={threshold} />
+      {threshold !== null && <Edges color={BRAND.musgo} lineWidth={1} threshold={threshold} />}
     </mesh>
   );
 });
@@ -1861,6 +2006,10 @@ interface BatchProps {
   castShadow?: boolean;
   /** Recebe sombra (material com luz). */
   receiveShadow?: boolean;
+  /** Árvores (trees.ts): índice de cada peça, gravado nos vértices (atributo aTree). */
+  treeIndex?: ReadonlyMap<string, number> | null;
+  /** Material da sombra (customDepthMaterial), ex.: o das árvores com fade. */
+  depthMaterial?: Material | null;
 }
 
 /** Material com luz precisa de normais (os lotes não têm: calculadas por face). */
@@ -1884,14 +2033,20 @@ const Batch = memo(
     lowerPass = null,
     castShadow = false,
     receiveShadow = false,
+    treeIndex = null,
+    depthMaterial = null,
   }: BatchProps) {
     const clippedRaycast = useMemo(
       () => (rangeRef ? makeClippedRaycast(rangeRef) : undefined),
       [rangeRef],
     );
     // A assinatura cobre os itens (o array muda a cada render; os membros, não).
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    const merged = useMemo(() => mergeBatch(items), [signature]);
+    const merged = useMemo(() => {
+      const m = mergeBatch(items);
+      if (treeIndex) m.geometry.setAttribute('aTree', treeAttribute(items, treeIndex));
+      return m;
+      // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [signature, treeIndex]);
     useEffect(() => () => merged.geometry.dispose(), [merged]);
     // Normais por face só quando o material tem luz (sem luz, não gasta CPU com elas).
     const lit = needsNormals(material);
@@ -1906,6 +2061,7 @@ const Batch = memo(
           material={material}
           castShadow={castShadow}
           receiveShadow={receiveShadow}
+          customDepthMaterial={depthMaterial ?? undefined}
           raycast={
             raycast === 'none' ? noRaycast : raycast === 'clipped' ? clippedRaycast : undefined
           }
@@ -1954,8 +2110,77 @@ const Batch = memo(
     a.pointer === b.pointer &&
     a.lowerPass === b.lowerPass &&
     a.castShadow === b.castShadow &&
-    a.receiveShadow === b.receiveShadow,
+    a.receiveShadow === b.receiveShadow &&
+    a.treeIndex === b.treeIndex &&
+    a.depthMaterial === b.depthMaterial,
 );
+
+/** Atributo aTree: o índice da árvore de cada vértice, na ordem do lote (mergeBatch). */
+function treeAttribute(items: BatchItem[], index: ReadonlyMap<string, number>) {
+  let n = 0;
+  for (const it of items) n += it.arrays.position.length / 3;
+  const out = new Float32Array(n);
+  let o = 0;
+  for (const it of items) {
+    const v = it.arrays.position.length / 3;
+    out.fill(index.get(it.key) ?? 0, o, o + v);
+    o += v;
+  }
+  return new BufferAttribute(out, 1);
+}
+
+/** Fade das árvores ligado (para testes sem mexer no app: globalThis.__VIDOMO_TREE_FADE__ = 'off'). */
+function treeFadeEnabled(): boolean {
+  return (globalThis as { __VIDOMO_TREE_FADE__?: unknown }).__VIDOMO_TREE_FADE__ !== 'off';
+}
+
+/** Tempo (ms) sem mexer a câmera para refazer a sombra (árvores que sumiram ou voltaram). */
+const TREE_SHADOW_IDLE_MS = 250;
+
+/**
+ * Avança o fade das árvores a cada quadro (só quando algo é desenhado: frameloop sob
+ * demanda) e pede quadros enquanto o fade anda. A sombra (mapa estático) é refeita quando a
+ * câmera para, se o conjunto de árvores ocultas mudou.
+ */
+function TreeFadeDriver({ fade }: { fade: TreeFade }) {
+  const get = useThree((s) => s.get);
+  const invalidate = useThree((s) => s.invalidate);
+  const last = useRef({ cam: [NaN, NaN, NaN] as Vec3, target: [NaN, NaN, NaN] as Vec3 });
+  const shadowDirty = useRef(false);
+  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(
+    () => () => {
+      if (timer.current) clearTimeout(timer.current);
+    },
+    [],
+  );
+  useFrame((state, delta) => {
+    const controls = state.controls as unknown as OrbitControlsImpl | null;
+    const cam = state.camera.position.toArray() as Vec3;
+    const target = (controls?.target.toArray() as Vec3 | undefined) ?? [0, 0, 0];
+    const step = fade.update(cam, target, delta * 1000);
+    if (step.hiddenChanged) shadowDirty.current = true;
+    if (step.animating) invalidate();
+    const l = last.current;
+    const moved = cam.some((v, i) => v !== l.cam[i]) || target.some((v, i) => v !== l.target[i]);
+    if (moved || step.animating) {
+      l.cam = cam;
+      l.target = target;
+      if (timer.current) clearTimeout(timer.current);
+      timer.current = setTimeout(() => {
+        timer.current = null;
+        if (!shadowDirty.current) return;
+        shadowDirty.current = false;
+        const { gl } = get();
+        if (gl.shadowMap.enabled) {
+          gl.shadowMap.needsUpdate = true;
+          invalidate();
+        }
+      }, TREE_SHADOW_IDLE_MS);
+    }
+  });
+  return null;
+}
 
 /** Unidade selecionada: fora dos lotes (Latão, contorno grosso, desenhada por cima). */
 const SelectedUnit = memo(function SelectedUnit({
@@ -2020,6 +2245,9 @@ interface Anim {
 
 function CameraRig({
   bounds,
+  site,
+  leisure,
+  vista,
   manifest,
   view,
   towerAzimuth,
@@ -2030,6 +2258,12 @@ function CameraRig({
   onInteractionEnd,
 }: {
   bounds: { min: Vec3; max: Vec3 };
+  /** Terreno: região do alvo da órbita no modo edifício. */
+  site: Bounds;
+  /** Área da vista "lazer" (null: sem áreas comuns planas). */
+  leisure: Bounds | null;
+  /** Vista pronta pedida pelo app (só no modo edifício). */
+  vista: ViewerVista | null;
   manifest: ViewerManifest;
   view: ResolvedView;
   /** Modo bloco: ângulo horizontal fixo (lado de fora do par); sem valor, o atual. */
@@ -2037,8 +2271,8 @@ function CameraRig({
   autoRotate: boolean;
   initialCamera?: CameraPreset;
   insets: string;
-  onTransitionEnd: (camera: CameraPreset) => void;
-  onInteractionEnd: (camera: CameraPreset) => void;
+  onTransitionEnd: (camera: CameraPreset, vista: ViewerVista | null) => void;
+  onInteractionEnd: (camera: CameraPreset, vista: ViewerVista | null) => void;
 }) {
   const get = useThree((s) => s.get);
   const invalidate = useThree((s) => s.invalidate);
@@ -2046,7 +2280,10 @@ function CameraRig({
   const anim = useRef<Anim | null>(null);
   const framing = useRef<Framing | null>(null);
   const appliedKey = useRef<string | null>(null);
+  // Vista pronta em que a câmera está agora (null depois que o usuário mexe nela).
+  const vistaNow = useRef<ViewerVista | null>(null);
   const { mode, floor: active, tower } = view;
+  const buildingVista = mode === 'building' ? vista : null;
   // Nos modos andar e bloco, a área livre (insets) entra na chave: abrir/fechar a ficha
   // reenquadra. No modo edifício só o centro se ajusta (ViewOffset), sem desfazer o zoom.
   const viewKey =
@@ -2054,7 +2291,7 @@ function CameraRig({
       ? `floor|${active?.key ?? ''}|${insets}`
       : mode === 'tower'
         ? `tower|${tower?.key ?? ''}|${insets}`
-        : 'building';
+        : `building|${buildingVista ?? ''}`;
 
   const framingFor = useCallback(
     (azimuth?: number, usePreset = false): Framing => {
@@ -2073,15 +2310,50 @@ function CameraRig({
       if (mode === 'tower' && tower) {
         return computeFraming(tower.bounds, fov, aspect, undefined, towerAzimuth ?? azimuth);
       }
-      return computeFraming(
+      const base = computeFraming(
         bounds,
         fov,
         aspect,
         usePreset ? manifest.cameras?.default : undefined,
         azimuth,
+        site,
       );
+      const area = buildingVista === 'lazer' ? leisure : buildingVista === 'geral' ? site : null;
+      if (!buildingVista || !area) return base;
+      // Vista pronta: a câmera cadastrada com o mesmo nome, ou a calculada pelo modelo.
+      const preset =
+        manifest.cameras?.[buildingVista] ??
+        computeAreaView(
+          area,
+          fov,
+          aspect,
+          buildingVista === 'geral' ? SITE_VIEW_ELEVATION : LEISURE_VIEW_ELEVATION,
+        );
+      const dist = Math.hypot(
+        preset.position[0] - preset.target[0],
+        preset.position[1] - preset.target[1],
+        preset.position[2] - preset.target[2],
+      );
+      return {
+        ...base,
+        position: preset.position,
+        target: preset.target,
+        maxDistance: Math.max(base.maxDistance, dist * 1.2),
+      };
     },
-    [get, mode, active, tower, towerAzimuth, bounds, manifest.cameras?.default, insets],
+    [
+      get,
+      mode,
+      active,
+      tower,
+      towerAzimuth,
+      bounds,
+      site,
+      leisure,
+      buildingVista,
+      manifest.cameras,
+      insets,
+    ],
   );
 
   const currentCamera = useCallback((): CameraPreset => {
@@ -2121,6 +2393,7 @@ function CameraRig({
     applyLimits(f);
     controls.current?.update();
     appliedKey.current = viewKey;
+    vistaNow.current = initialCamera ? null : buildingVista;
     invalidate();
     // Só no modelo novo; trocas de modo/andar são animadas abaixo.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -2129,14 +2402,22 @@ function CameraRig({
   // Troca de modo ou de andar: transição suave (≤ 600 ms), ou direta com reduced-motion.
   useEffect(() => {
     if (appliedKey.current === viewKey) return;
+    const prevKey = appliedKey.current;
     appliedKey.current = viewKey;
     const c = controls.current;
     if (!c) return;
+    // Saiu da vista pronta (o usuário mexeu na câmera, ou o app limpou): a câmera fica onde
+    // está, com os limites do modo edifício.
+    if (viewKey === 'building|' && prevKey?.startsWith('building|')) {
+      vistaNow.current = null;
+      return;
+    }
     const cam = get().camera;
     const fromP = cam.position.toArray() as Vec3;
     const fromT = c.target.toArray() as Vec3;
     const f = framingFor(azimuthOf(fromP, fromT));
     framing.current = f;
+    vistaNow.current = buildingVista;
     const dur = transitionMs(prefersReducedMotion());
     if (dur === 0) {
       cam.position.set(...f.position);
@@ -2144,7 +2425,7 @@ function CameraRig({
       applyLimits(f);
       c.update();
       invalidate();
-      onTransitionEnd(currentCamera());
+      onTransitionEnd(currentCamera(), vistaNow.current);
       return;
     }
     // Limites soltos durante a animação (senão o OrbitControls "puxa" a câmera de volta).
@@ -2155,7 +2436,16 @@ function CameraRig({
     c.enabled = false;
     anim.current = { fromP, fromT, toP: f.position, toT: f.target, start: performance.now(), dur };
     invalidate();
-  }, [viewKey, framingFor, get, applyLimits, invalidate, onTransitionEnd, currentCamera]);
+  }, [
+    viewKey,
+    buildingVista,
+    framingFor,
+    get,
+    applyLimits,
+    invalidate,
+    onTransitionEnd,
+    currentCamera,
+  ]);
 
   useFrame(() => {
     const a = anim.current;
@@ -2170,7 +2460,7 @@ function CameraRig({
       if (framing.current) applyLimits(framing.current);
       c.enabled = true;
       c.update();
-      onTransitionEnd(currentCamera());
+      onTransitionEnd(currentCamera(), vistaNow.current);
     }
     invalidate();
   });
@@ -2184,7 +2474,11 @@ function CameraRig({
       autoRotate={autoRotate}
       autoRotateSpeed={4}
       screenSpacePanning
-      onEnd={() => onInteractionEnd(currentCamera())}
+      onEnd={() => {
+        // Mexer na câmera sai da vista pronta.
+        vistaNow.current = null;
+        onInteractionEnd(currentCamera(), null);
+      }}
       onChange={() => {
         const c = controls.current;
         const f = framing.current;

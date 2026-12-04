@@ -100,15 +100,21 @@ export function subscribeLoadedInteriors(listener: () => void): () => void {
   return () => interiorListeners.delete(listener);
 }
 
-/** Lê o GLB simples de um tipo (uma vez por tipo; reaproveitado entre unidades e andares). */
-export function extractInterior(root: Object3D): InteriorSource {
+/**
+ * Lê o GLB de um tipo (uma vez por tipo; reaproveitado entre unidades e andares). `edges`:
+ * calcula o contorno técnico das peças (o viewer só desenha com a prop contornos).
+ */
+export function extractInterior(
+  root: Object3D,
+  { edges = true }: { edges?: boolean } = {},
+): InteriorSource {
   const model = extractBuilding(root);
   const parts: InteriorPart[] = [];
   for (const p of [...model.structure, ...model.floors, ...model.units]) {
     const src = p.sourceMaterial as (typeof p.sourceMaterial & { color?: Color }) | null;
     const role = interiorRole(p.name);
     const material = role !== 'glass' && needsMaterial(src) ? src : null;
-    const outline = !NO_OUTLINE.test(p.name) && !isAlphaMaterial(src);
+    const outline = edges && !NO_OUTLINE.test(p.name) && !isAlphaMaterial(src);
     parts.push({
       role,
       arrays: partArrays(p.geometry, p.matrix, outline ? 30 : null),

@@ -33,6 +33,9 @@
  *   - Sombra (modelos com luz): --shadows auto|on|off fixa o modo do viewer
  *     (globalThis.__VIDOMO_SHADOWS__); o relatório diz se a qualidade adaptativa desligou
  *     a sombra (performance.mark('vidomo:shadows-off'))
+ *   - Árvores: --trees off desliga o fade das árvores em impostor (comparar o custo dele)
+ *   - Luz: --luz sol liga a luz como se o GLB leve tivesse extras.vidomo_luz = "sol"
+ *     (globalThis.__VIDOMO_LUZ__; teste antes de gravar a marcação no arquivo)
  */
 import { existsSync } from 'node:fs';
 import { parseArgs } from 'node:util';
@@ -46,6 +49,8 @@ const { values } = parseArgs({
     network: { type: 'string', default: 'slow4g' },
     unit: { type: 'string', default: '802' },
     shadows: { type: 'string', default: 'auto' },
+    trees: { type: 'string', default: 'on' },
+    luz: { type: 'string', default: 'modelo' },
     json: { type: 'boolean', default: false },
   },
 });
@@ -242,6 +247,12 @@ async function measureOnce(browser: Browser, url: string, cpu: number): Promise<
     await page.evaluateOnNewDocument(
       `globalThis.__VIDOMO_SHADOWS__ = ${JSON.stringify(values.shadows)};`,
     );
+  }
+  if (values.luz === 'sol') {
+    await page.evaluateOnNewDocument(`globalThis.__VIDOMO_LUZ__ = 'sol';`);
+  }
+  if (values.trees === 'off') {
+    await page.evaluateOnNewDocument(`globalThis.__VIDOMO_TREE_FADE__ = 'off';`);
   }
   await page.emulate({
     viewport: { width: 360, height: 800, deviceScaleFactor: 2, isMobile: true, hasTouch: false },
